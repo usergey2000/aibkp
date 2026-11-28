@@ -1021,53 +1021,80 @@ main() {
     fi
 
     log_info "Starting backup with $jobs workers, depth=$depth"
+    # Retry loop: repeat transfers for any tasks that encountered errors, up to 5 iterations
+    local had_pool_errors=0 max_retries=5 retry_iteration=0
+    while true; do
+        ((retry_iteration++)) || true
 
-    local had_pool_errors=0
-
-    # Process each backup job
-    for job in "${BACKUP_JOBS[@]}"; do
-        IFS='|' read -r src dest <<< "$job"
-
-        if [[ ! -d "$src" ]]; then
-            log_error "Source directory does not exist: $src"
-            continue
+        if [[ $had_pool_errors -eq 1 ]]; then
+            log_info "=== Retry iteration $((retry_iteration - 1))/$max_retries ==="
         fi
 
-        log_info "Processing: $src -> $dest"
+        # Clean old task logs so analyse_logs only sees this pass's results
+        find "$LOG_DIR" -maxdepth 1 -type f -name "*.log" -delete 2>/dev/null || true
 
-        # Check if lustre is detected at source
-        local lustre_check
-        lustre_check=$(check_lustre_xattr "$src")
-        log_info "Lustre check for source $src: $lustre_check"
+        # Process each backup job (per-job errors accumulate into had_pool_errors)
+        for job in "${BACKUP_JOBS[@]}"; do
+            IFS='|' read -r src dest <<< "$job"
 
-        # Build rsync options for this destination
-        local rsync_opts
-        rsync_opts=$(build_rsync_options "$dest" "$lustre_check")
-        log_info "Using rsync options: $rsync_opts"
+            if [[ ! -d "$src" ]]; then
+                log_error "Source directory does not exist: $src"
+                continue
+            fi
 
-        # Add --dry-run to rsync options if in dry run mode
-        if [[ "$dry_run" == "true" ]]; then
-            rsync_opts="$rsync_opts --dry-run"
-            log_info "Added --dry-run to rsync options"
+            log_info "Processing: $src -> $dest"
+            # Check if lustre is detected at source
+            local lustre_check
+            lustre_check=$(check_lustre_xattr "$src")
+            log_info "Lustre check for source $src: $lustre_check"
+
+            # Build rsync options for this destination
+            local rsync_opts
+            rsync_opts=$(build_rsync_options "$dest" "$lustre_check")
+            log_info "Using rsync options: $rsync_opts"
+
+            # Add --dry-run to rsync options if in dry run mode
+            if [[ "$dry_run" == "true" ]]; then
+                rsync_opts="$rsync_opts --dry-run"
+                log_info "Added --dry-run to rsync options"
+            fi
+
+            # Build task queue (pass task_size_gb for splitting)
+            local task_queue
+            task_queue=$(mktemp -d)
+            build_task_queue "$src" "$dest" "$depth" "$task_queue" "$rsync_opts" "$task_size_gb"
+
+            local task_count
+            task_count=$(find "$task_queue" -name "task_*" -type f 2>/dev/null | wc -l)
+            log_info "Built task queue with $task_count tasks"
+
+            # Run worker pool and track errors
+            if ! run_worker_pool "$task_queue" "$jobs" "$LOG_DIR" "$depth" "$rsync_opts"; then
+                had_pool_errors=1
+            fi
+
+            # Clean up task queue directory (owned by this function call)
+            rm -rf "$task_queue" 2>/dev/null || true
+
+        done
+
+        # Analyse logs for errors
+        local error_count
+        analyse_logs "$LOG_DIR" && error_count=0 || error_count=$?
+        if [[ $error_count -eq 0 ]]; then
+            log_info "All tasks completed without errors."
+            break
         fi
 
-        # Build task queue (pass task_size_gb for splitting)
-        local task_queue
-        task_queue=$(mktemp -d)
-        build_task_queue "$src" "$dest" "$depth" "$task_queue" "$rsync_opts" "$task_size_gb"
-
-        local task_count
-        task_count=$(find "$task_queue" -name "task_*" -type f 2>/dev/null | wc -l)
-        log_info "Built task queue with $task_count tasks"
-
-        # Run worker pool and track errors
-        if ! run_worker_pool "$task_queue" "$jobs" "$LOG_DIR" "$depth" "$rsync_opts"; then
-            had_pool_errors=1
+        # Still retries available? Log errors and continue to next iteration
+        if [[ $retry_iteration -ge $max_retries ]]; then
+            log_error "Reached max retry limit ($max_retries) with remaining errors."
+            break
         fi
 
-        # Clean up task queue directory (owned by this function call)
-        rm -rf "$task_queue" 2>/dev/null || true
-
+        local err_file="$LOG_DIR/err_retry_${retry_iteration}_$(date +%H%M%S).sum"
+        grep -ciE 'rsync error:|error:' "$GLOBAL_LOG" > "$err_file" 2>/dev/null || true
+        log_error "Errors remain after iteration $retry_iteration/$max_retries; re-running transfers (next iteration will retry all tasks)..."
     done
 
     # Clean up any leftover .tasks directories from failed runs
@@ -1079,15 +1106,19 @@ main() {
     rm -f "$LOG_DIR"/task_*.log.processing 2>/dev/null || true
     rm -f "$LOG_DIR"/*.tmp.log 2>/dev/null || true
 
-    # Analyse logs for errors (ignore errors to allow script to complete)
-    analyse_logs "$LOG_DIR" || true
+    # Analyse FINAL logs for errors (ignore errors to allow script to complete)
+    local final_error_count=0
+    if [[ $had_pool_errors -eq 1 ]]; then
+        log_info "Performing final error analysis..."
+        analyse_logs "$LOG_DIR" || final_error_count=$?
+    fi
 
     # Log job end time
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] --------------------------" >> "$GLOBAL_LOG"
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Job ended at $(date)" >> "$GLOBAL_LOG"
 
-    # Exit with error if any pool-level failures occurred
-    if [[ $had_pool_errors -eq 1 ]]; then
+    # Exit with error if any pool-level failures occurred OR final analysis still has errors
+    if [[ $had_pool_errors -eq 1 ]] || [[ $final_error_count -ne 0 ]]; then
         return 1
     fi
 }
