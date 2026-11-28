@@ -1117,6 +1117,11 @@ main() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] --------------------------" >> "$GLOBAL_LOG"
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Job ended at $(date)" >> "$GLOBAL_LOG"
 
+    # Gzip the global log to save space in LOG_DIR before exit
+    if [[ -f "$GLOBAL_LOG" ]]; then
+        gzip "$GLOBAL_LOG" 2>/dev/null || true
+    fi
+
     # Exit with error if any pool-level failures occurred OR final analysis still has errors
     if [[ $had_pool_errors -eq 1 ]] || [[ $final_error_count -ne 0 ]]; then
         return 1
