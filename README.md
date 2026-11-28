@@ -33,6 +33,7 @@ Run with: `./create_test_data.sh`
 | `ADMIN_EMAIL` | Admin notification email (default: `admin@example.com`) |
 | `RSYNC_OPTS` | rsync flags (default: `-lptgoDzhHAs --delete-after -v --numeric-ids`) — includes `-h` for human-readable output, `-X` for extended attributes |
 | `LOG_DIR` | Per-task logs directory (default: `./bkplog`) |
+| `TASK_SIZEGB` | Chunk size threshold in GB (default: `100`; set to `0` or unset to disable chunking) |
 
 ## Usage
 

@@ -33,7 +33,10 @@ fi
 
 # rsync flags
 RSYNC_OPTS="-lptgoDzhHAs --delete-after -v --numeric-ids"
-#
+
+# Maximum task size in GB before chunking (0 = disable chunking; override via env var)
+TASK_SIZEGB="${TASK_SIZEGB:-100}"
+
 SCRIPT_NAME=$(basename "$0" .sh)
 
 # Directory patterns to exclude (weekdays vs Saturday)
@@ -918,7 +921,10 @@ main() {
     local jobs="$MAX_JOBS"
     local depth=""
     local depth_specified="false"
-    local task_size_gb=0
+    local task_size_gb="${TASK_SIZEGB:-100}"
+    if [[ "$task_size_gb" -le 0 ]]; then
+        task_size_gb=0
+    fi
     local cmd_args="$*"
 
     # Parse arguments
