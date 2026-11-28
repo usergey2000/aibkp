@@ -303,6 +303,7 @@ build_task_queue() {
     local depth="$3"
     local task_dir="$4"
     local rsync_opts="$5"
+    local task_size_gb="${6:-0}"  # optional: max GB per chunk (0 = no splitting)
 
     # Create a task directory with unique task files
     rm -rf "$task_dir"
@@ -310,7 +311,7 @@ build_task_queue() {
 
     # Add source directory itself as a task (for files directly in source)
     local task_file="${task_dir}/task_$(printf '%06d' 0)"
-    echo "0|$src_dir|$dest_dir|$rsync_opts" > "$task_file"
+    echo "0|$src_dir|$dest_dir|$rsync_opts|" > "$task_file"
     local task_id=1
 
     # OPTIMIZED: Use fd to get all directories at once, calculate depths using sed/awk
@@ -350,13 +351,177 @@ build_task_queue() {
             local abs_src_dir
             abs_src_dir=$(cd "$(dirname "$dir")" && pwd)/$(basename "$dir")
             task_file="${task_dir}/task_$(printf '%06d' $task_id)"
-            echo "$rel_depth|$abs_src_dir|$dest_path|$rsync_opts" > "$task_file"
+            echo "$rel_depth|$abs_src_dir|$dest_path|$rsync_opts|" > "$task_file"
             ((task_id++)) || true
         fi
     done < <(fd -u --type directory --min-depth 1 --max-depth "$max_depth" . "$src_dir" 2>/dev/null | sort | grep -vE "$filter_pattern" || true)
+
+    # Post-process: split any tasks whose content exceeds TASK_SIZEGB
+    if [[ "$task_size_gb" -gt 0 ]]; then
+        local max_bytes=$((task_size_gb * 1073741824))
+        while IFS= read -r task_file; do
+            [[ -f "$task_file" ]] || continue
+            local task_line
+            task_line=$(cat "$task_file")
+            local t_src t_dest t_level
+            IFS='|' read -r t_level t_src t_dest _ <<< "$task_line"
+
+            # Calculate total size of content in this task's subtree
+            local total_content=0
+            if [[ -d "$t_src" ]]; then
+                total_content=$(find "$t_src" -type f -exec stat -c%s {} + 2>/dev/null | awk '{s+=$1} END {print s+0}')
+            fi
+
+            if [[ $total_content -le $max_bytes ]]; then
+                continue  # no splitting needed for this task
+            fi
+
+            # Get include/exclude filter lines from chunk_subtree; capture split count on stderr
+            local chunk_lines num_chunks
+            local tmp_split_count
+            tmp_split_count=$(mktemp)
+            chunk_lines=$(chunk_subtree "$t_src" "$max_bytes" 2>"$tmp_split_count") || true
+            num_chunks=$(grep -oP '__split__:\K[0-9]+' "$tmp_split_count" 2>/dev/null || echo 0)
+            rm -f "$tmp_split_count"
+            if [[ $num_chunks -le 1 ]]; then
+                continue  # nothing to split into
+            fi
+
+            # Remove original task and create split tasks with include/exclude filters
+            rm -f "$task_file"
+            local chunk_idx=0
+            while IFS= read -r filter_line; do
+                [[ -z "$filter_line" ]] && continue
+                ((chunk_idx++)) || true
+                local split_task="${task_dir}/task_$(printf '%06d' $task_id)"
+                task_id=$((task_id + 1))
+                # Write: level|src|dest|rsync_opts_with_filter|task_size_gb
+                echo "${t_level}|${t_src}|${t_dest}|${rsync_opts} ${filter_line}|-1" > "$split_task"
+            done <<< "$chunk_lines"
+        done < <(find "$task_dir" -name "task_*" -type f 2>/dev/null | sort)
+    fi
 }
 
 # ====== Phase 2: Pool - Worker Pool Management =====
+
+# chunk_subtree -- split a directory's content by total size threshold
+# Walks all files in a source tree, groups immediate children into chunks
+# so each chunk transfers at most max_bytes worth of data.
+# Returns the number of new task lines written to stdout (each line is an
+# rsync include/exclude filter list separated by "|").
+chunk_subtree() {
+    local src_dir="$1"
+    local max_bytes="$2"
+
+    # Collect total size for each immediate child directory or file
+    local tmp_entries
+    tmp_entries=$(mktemp)
+
+    local is_file_root=0
+    local children
+    children=$(find "$src_dir" -maxdepth 1 -not -path "$src_dir" \( -type f -o -type d \) -print0 2>/dev/null)
+    if [[ -z "$children" ]]; then
+        rm -f "$tmp_entries"
+        return 0
+    fi
+
+    # Check if this is a root-level task (immediate files present = --dirs mode)
+    while IFS= read -r -d '' child; do
+        if [[ -f "$child" ]]; then
+            is_file_root=1
+            break
+        fi
+    done <<< "$children"
+
+    # Build array of "name\tsize" per immediate child (use stat for real sizes)
+    local tmp_sizes
+    tmp_sizes=$(mktemp)
+    while IFS= read -r -d '' child; do
+        [[ "$child" == "$src_dir" ]] && continue
+        local csize=0
+        if [[ -f "$child" ]]; then
+            csize=$(stat -c%s "$child" 2>/dev/null || echo 0)
+        elif [[ -d "$child" ]]; then
+            # Sum all files in subtree
+            csize=$(find "$child" -type f -exec stat -c%s {} + 2>/dev/null | awk '{s+=$1} END {print s+0}')
+        fi
+        printf '%s\t%s\n' "$(basename "$child")" "$csize" >> "$tmp_sizes"
+    done < <(find "$src_dir" -maxdepth 1 -not -path "$src_dir" \( -type f -o -type d \) -print0 2>/dev/null)
+
+    local total_bytes=0
+    while IFS=$'\t' read -r _name sz; do
+        total_bytes=$((total_bytes + sz))
+    done < "$tmp_sizes"
+
+    if [[ $total_bytes -le $max_bytes ]]; then
+        rm -f "$tmp_entries" "$tmp_sizes"
+        return 0  # no splitting needed
+    fi
+
+    local num_chunks=$(( (total_bytes + max_bytes - 1) / max_bytes ))
+
+    # Group child names into chunks via cumulative size accumulation
+    local tmp_chunks
+    tmp_chunks=$(mktemp)
+    for ((c=0; c<num_chunks; c++)); do
+        echo "" >> "$tmp_chunks"
+    done
+
+    # Assign each child to a chunk: fits in current, or overflows to next
+    local acc=0 chunk_idx=0
+    while IFS=$'\t' read -r name sz; do
+        if [[ $acc -eq 0 ]]; then
+            acc=$sz
+        elif [[ $((acc + sz)) -le $max_bytes ]]; then
+            acc=$((acc + sz))
+        else
+            ((chunk_idx++)) || true
+            acc=$sz
+        fi
+        echo "$src_dir/$name" >> "${tmp_chunks}.${chunk_idx}"
+    done < "$tmp_sizes"
+
+    rm -f "$tmp_entries" "$tmp_sizes"
+
+    # Output one rsync filter line per chunk, then return number of new tasks (num_chunks-1)
+    for ((c=0; c<num_chunks; c++)); do
+        local chunk_file="${tmp_chunks}.${c}"
+        [[ -f "$chunk_file" ]] || continue
+
+        local include_list=""
+        local entries
+        entries=$(cat "$chunk_file")
+        while IFS= read -r entry; do
+            [[ -z "$entry" ]] && continue
+            local base
+            base=$(basename "$entry")
+            local parent_dir
+            parent_dir=$(dirname "$entry" | sed "s|^${src_dir}/\?.*|.|")
+
+            # Ensure "." is always first include for traversal
+            if [[ $c -eq 0 ]]; then
+                include_list="./"
+            fi
+
+            if [[ "$parent_dir" == "." ]]; then
+                include_list="${include_list} --include='${base}'"
+            else
+                # Need parent path components so rsync can descend
+                include_list="${include_list} --include='${parent_dir}' --include='${parent_dir}/${base}/'"
+            fi
+
+            if [[ -d "$entry" ]]; then
+                include_list="${include_list} --exclude='*'"
+            fi
+        done <<< "$entries"
+
+        echo " ${include_list}"
+    done
+
+    rm -f "${tmp_chunks}" "${tmp_chunks}".*
+    echo "__split__:${num_chunks}" >&2
+    return $((num_chunks - 1))
+}
 
 # Track failed tasks within this pool run
 FAILED_TASKS=""
@@ -371,15 +536,22 @@ process_task() {
     task=$(cat "$task_file")
     rm -f "$task_file"
 
-    local level src dest rsync_opts
-    IFS='|' read -r level src dest rsync_opts <<< "$task"
+    local level src dest rsync_opts task_size_gb
+    IFS='|' read -r level src dest rsync_opts task_size_gb <<< "$task"
+    task_size_gb="${task_size_gb:-0}"
 
     # Use worker_id based on task file number for consistent logging
     local task_basename="${task_file##*/}"
     # Handle both task_XXX and task_XXX.processing naming
     local worker_id="${task_basename%.processing}"
     worker_id="${worker_id#task_}"
-    local log_file="$log_dir/task_${worker_id}.log"
+
+    # Calculate base name from source directory (used in log filename)
+    local src_base
+    src_base=$(basename "$src")
+
+    # Initial log file used during rsync execution (renamed after transfer size is known)
+    local tmp_log="$log_dir/${src_base}_${worker_id}.tmp.log"
 
     # Parse destination once and cache the result
     local remote_host="" remote_path="" is_remote=0
@@ -398,6 +570,11 @@ process_task() {
         rsync_opts="$rsync_opts -r"
     fi
 
+    # Log chunk info when this is a split subtask
+    if [[ "$task_size_gb" == "-1" ]]; then
+        log_info "Task $worker_id: CHUNKED subtask (content pre-split by TASK_SIZEGB)"
+    fi
+
     # Build rsync options as string
     local rsync_opts_str="$rsync_opts"
 
@@ -406,13 +583,13 @@ process_task() {
         log_info "Task $worker_id: rsync $rsync_opts_str '$src/' '$dest'"
         local escaped_path
         escaped_path=$(escape_single_quotes "$remote_path")
-        echo "Running: ssh -n $remote_host \"mkdir -p '$escaped_path' \" " >> "$log_file"
-        echo "Running: rsync $rsync_opts_str '$src/' '$dest'" >> "$log_file"
+        echo "Running: ssh -n $remote_host \"mkdir -p '$escaped_path' \" " >> "$tmp_log"
+        echo "Running: rsync $rsync_opts_str '$src/' '$dest'" >> "$tmp_log"
     else
         log_info "Task $worker_id: rsync $rsync_opts_str '$src/' '$dest'"
-        echo "Running: rsync $rsync_opts_str '$src/' '$dest'" >> "$log_file"
+        echo "Running: rsync $rsync_opts_str '$src/' '$dest'" >> "$tmp_log"
     fi
-    echo "DEBUG: remote_path='$remote_path', is_remote=$is_remote" >> "$log_file"
+    echo "DEBUG: remote_path='$remote_path', is_remote=$is_remote" >> "$tmp_log"
 
     # Execute rsync with proper quoting of options array
     local rsync_args
@@ -424,14 +601,51 @@ process_task() {
         local escaped_path
         escaped_path=$(escape_single_quotes "$remote_path")
         ssh -n "$remote_host" "mkdir -p '$escaped_path'" 2>/dev/null || true
-        rsync "${rsync_args[@]}" "$src/" "$dest/" >> "$log_file" 2>&1 || result=$?
+        rsync "${rsync_args[@]}" "$src/" "$dest/" >> "$tmp_log" 2>&1 || result=$?
     else
         # Local destination - create directory
         mkdir -p "$dest"
-        rsync "${rsync_args[@]}" "$src/" "$dest/" >> "$log_file" 2>&1 || result=$?
+        rsync "${rsync_args[@]}" "$src/" "$dest/" >> "$tmp_log" 2>&1 || result=$?
     fi
 
-    echo "Exit status: $result" >> "$log_file"
+    echo "Exit status: $result" >> "$tmp_log"
+
+    # Extract total bytes from rsync output ("total size is N" or "total size is X[K|M|G|T]").
+    # Handle both plain numbers and human-readable suffixes (rsync -h).
+    local raw_total=""
+    raw_total=$(grep -oE 'total size is [0-9]+\.?[0-9]*[KMGTP]?%'? "$tmp_log" | tail -1 | grep -oE '[0-9]+\.?[0-9]*[KMGTP]?' || true)
+
+    local bytes_transferred=0
+    if [[ -n "$raw_total" ]]; then
+        # Parse number and optional suffix
+        local num="${raw_total%%[KkMmGgTtPp]*}"
+        local suffix="${raw_total##*[0-9.]}"
+        case "${suffix^^}" in
+            K) bytes_transferred=$(awk "BEGIN {printf \"%d\", $num * 1024}") ;;
+            M) bytes_transferred=$(awk "BEGIN {printf \"%d\", $num * 1048576}") ;;
+            G) bytes_transferred=$(awk "BEGIN {printf \"%d\", $num * 1073741824}") ;;
+            T) bytes_transferred=$(awk "BEGIN {printf \"%d\", $num * 1099511627776}") ;;
+            *) bytes_transferred="$(( num ))" ;;
+        esac
+    fi
+
+    # Convert bytes to GB rounded to nearest integer
+    local ts_gb=""
+    if [[ $bytes_transferred -gt 0 ]]; then
+        ts_gb=$(awk "BEGIN {printf \"%d\", int($bytes_transferred / 1073741824 + 0.5)}")
+    else
+        ts_gb="0"
+    fi
+
+    # Final log filename: basename_TSgb.log (e.g. test_data_2gb.log)
+    local final_log="$log_dir/${src_base}_${ts_gb}gb.log"
+
+    # If tmp_log exists, rename it to the final name; otherwise create empty log
+    if [[ -s "$tmp_log" ]]; then
+        mv "$tmp_log" "$final_log"
+    else
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] ${src_base}_${ts_gb}gb  bytes_transferred=$bytes_transferred ($ts_gb GB)" > "$final_log"
+    fi
 
     # Propagate exit code so caller's wait() picks it up
     return $result
@@ -584,7 +798,7 @@ analyse_logs() {
     # Single pass through all logs: collect errors and count in one grep
     local error_lines=()
 
-    for log_file in "$log_dir"/task_*.log "$log_dir"/worker_*.log; do
+    for log_file in "$log_dir"/*_*.log; do
         [[ -f "$log_file" ]] || continue
 
         # Count matches in one pass
@@ -640,18 +854,19 @@ trap handle_signal INT TERM
 
 usage() {
     cat <<EOF
-Usage: $0 [--dry-run] [--jobs N] [--depth N]
+Usage: $0 [--dry-run] [--jobs N] [--depth N] [--task-sizegb N]
 
 Options:
-    --dry-run   Show what would be done without making changes
-    --jobs N    Number of parallel workers (default: $MAX_JOBS)
-    --depth N   Maximum directory depth to process (default: calculated from source)
-    --help      Show this help message
+    --dry-run         Show what would be done without making changes
+    --jobs N          Number of parallel workers (default: $MAX_JOBS)
+    --depth N         Maximum directory depth to process (default: calculated from source)
+    --task-sizegb N   Split large tasks into chunks of at most N GB
+    --help            Show this help message
 
 Configuration (environment variables):
-    BACKUP_JOBS   Array of "source;destination" pairs
-    RSYNC_OPTS    rsync flags (default: $RSYNC_OPTS)
-    LOG_DIR       Per-task logs directory (default: $LOG_DIR)
+    BACKUP_JOBS       Array of "source;destination" pairs
+    RSYNC_OPTS        rsync flags (default: $RSYNC_OPTS)
+    LOG_DIR           Per-task logs directory (default: $LOG_DIR)
 EOF
 }
 
@@ -703,6 +918,7 @@ main() {
     local jobs="$MAX_JOBS"
     local depth=""
     local depth_specified="false"
+    local task_size_gb=0
     local cmd_args="$*"
 
     # Parse arguments
@@ -724,6 +940,14 @@ main() {
             --depth)
                 depth="$2"
                 depth_specified="true"
+                shift 2
+                ;;
+            --task-sizegb)
+                task_size_gb="$2"
+                if [[ $task_size_gb -le 0 ]]; then
+                    log_error "Task size must be a positive integer (GB)"
+                    exit 1
+                fi
                 shift 2
                 ;;
             --help)
@@ -756,6 +980,9 @@ main() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Job started at $(date)" >> "$GLOBAL_LOG"
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] BACKUP_JOBS=(${BACKUP_JOBS[*]})" >> "$GLOBAL_LOG"
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] MAX_JOBS=$MAX_JOBS" >> "$GLOBAL_LOG"
+    if [[ $task_size_gb -gt 0 ]]; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] TASK_SIZEGB=$task_size_gb (tasks will be split into chunks)" >> "$GLOBAL_LOG"
+    fi
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Command: $0 $cmd_args" >> "$GLOBAL_LOG"
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] --------------------------" >> "$GLOBAL_LOG"
 
@@ -818,10 +1045,10 @@ main() {
             log_info "Added --dry-run to rsync options"
         fi
 
-        # Build task queue
+        # Build task queue (pass task_size_gb for splitting)
         local task_queue
         task_queue=$(mktemp -d)
-        build_task_queue "$src" "$dest" "$depth" "$task_queue" "$rsync_opts"
+        build_task_queue "$src" "$dest" "$depth" "$task_queue" "$rsync_opts" "$task_size_gb"
 
         local task_count
         task_count=$(find "$task_queue" -name "task_*" -type f 2>/dev/null | wc -l)
@@ -841,9 +1068,10 @@ main() {
     rm -rf /tmp/*.tasks 2>/dev/null || true
     rm -rf /tmp/tmp.*.tasks 2>/dev/null || true
 
-    # Clean up any leftover .processing files in log directory from failed runs
+    # Clean up any leftover .processing files and tmp logs in log directory from failed runs
     rm -f "$LOG_DIR"/*.processing 2>/dev/null || true
     rm -f "$LOG_DIR"/task_*.log.processing 2>/dev/null || true
+    rm -f "$LOG_DIR"/*.tmp.log 2>/dev/null || true
 
     # Analyse logs for errors (ignore errors to allow script to complete)
     analyse_logs "$LOG_DIR" || true

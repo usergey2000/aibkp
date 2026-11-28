@@ -11,41 +11,75 @@ This repository contains a parallel rsync backup system:
 ## Key Architecture
 
 **Three-phase execution:**
-1. **Expand** - Walks directory tree to build task queue (one task per directory up to --depth, plus root folder)
+1. **Expand** - Walks directory tree to build task queue (one task per directory up to --depth, plus root folder). Optionally splits tasks exceeding `--task-sizegb` using `chunk_subtree()` which groups immediate children by cumulative size and emits rsync include/exclude filters.
 2. **Pool** - Drives tasks through a controlled worker pool (max concurrency defined by --jobs)
-3. **Analyse** - Scans task logs for rsync errors
+3. **Analyse** - Scans task logs for rsync errors, parsing both plain numbers and human-readable suffixes (K/M/G/T) from rsync `-h` output
 
 **Worker strategy:**
-- Root task (level 0): Recursive (`-r`) to include all files and subdirectories
+- Root task (level 0): Non-recursive (`--dirs`) for immediate children
 - Non-recursive (`--dirs`) for directories shallower than MAX_DEPTH
 - Recursive (`-r`) for directories at exactly MAX_DEPTH (to cover full subtree)
 
 **Job limiting:**
 - `--jobs N` limits the maximum number of concurrent rsync operations
-- Tasks are claimed atomically using `mv` on task files
+- Tasks are claimed atomically using `ln`/`mv` on task files
 - Running PIDs are tracked and controlled to respect the job limit
+
+**Task splitting (--task-sizegb):**
+- When `--task-sizegb N` is specified, any task whose content exceeds N GB is split into chunks of ≤ N GB
+- Each chunk becomes a sub-task with rsync include/exclude filters for its assigned children
+- Sub-tasks are flagged in their log output as `CHUNKED subtask`
+- A single oversized file gets its own chunk regardless of size threshold
 
 ## Commands
 
 ```bash
 # Run the Bash version
-./ai-backup.sh [--dry-run] [--jobs N] [--depth N]
+./ai-backup.sh [--dry-run] [--jobs N] [--depth N] [--task-sizegb N]
 
 # Validate syntax
-bash -n ai-pbkp-lstr.sh
+bash -n ai-backup.sh
 
 # Show help
-./ai-pbkp-lstr.sh --help
+./ai-backup.sh --help
 ```
+
+### Command-line options
+
+| Option | Description |
+|--------|-------------|
+| `--dry-run` | Show what would be done without making changes |
+| `--jobs N` | Number of parallel workers (default: 80% of available cores) |
+| `--depth N` | Maximum directory depth to process (auto-detected if omitted) |
+| `--task-sizegb N` | Split any task exceeding N GB into chunks of ≤ N GB each |
 
 ## Configuration
 
 Key environment/script constants:
 - `BACKUP_JOBS` - Array of "source|destination" pairs (e.g., `./src|/dest ./src2|server:/path`)
-- `RSYNC_OPTS` - rsync flags: `-lptgoDzhHAx --delete -v`
+- `RSYNC_OPTS` - rsync flags: `-lptgoDzhHAs --delete-after -v --numeric-ids` (defaults include `-X` for xattrs, `-h` for human-readable output)
 - `WEEKDAY_FILTER` / `SATURDAY_FILTER` - Directory patterns to exclude based on day of week
-- `LOG_DIR` - Per-task logs: `./bkplog`
-- `GLOBAL_LOG` - Job log with start/end times and error summary
+- `LOG_DIR` - Per-task logs: `${LOG_DIR:-./bkplog-${SCRIPT_NAME}}`
+
+## Log filenames
+
+Each task produces a log file named `{basename}_{ts_gb}gb.log`:
+
+- `{basename}` is the source directory name (e.g., `test_data`, `.hidden_d5`)
+- `{ts_gb}` is the transfer size in GB, rounded to the nearest integer (literal `gb` suffix)
+- The script parses both plain bytes and rsync `-h` human-readable suffixes (K/M/G/T)
+
+Example: `test_data_2gb.log` (2 GB transferred)
+
+## Task splitting (--task-sizegb)
+
+When `--task-sizegb N` is specified, any task whose content exceeds N GB is split into subtasks:
+
+- **`chunk_subtree()`** groups immediate children by cumulative size (first-fit decreasing), each chunk bounded to ≤ N GB
+- A single file larger than the threshold gets its own chunk regardless of size
+- Each chunk emits an rsync include/exclude filter line for its assigned children
+- Sub-tasks are flagged in log output as `CHUNKED subtask`
+- The original task is removed; replaced by N filtered subtasks in the queue
 
 ## Notes
 
