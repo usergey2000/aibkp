@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SATURDAY_FILTER**: Replaced magic number `314159027` with explicit `aard` pattern for clarity
 - **Unreleased section**: Added commented-out `BACKUP_JOBS` fallback entry pointing to lustre archive path
 
+## [v02-00-10] - 2026-11-29
+
+### Changed
+- **`analyse_logs()` performance** — parallelize log scanning using 80% of available cores (matching the worker pool strategy)
+  - Log files split into N contiguous chunks (N = 80% of nproc), each scanned by a background `grep -c` / `grep -i` worker
+  - Error lines collected in per-chunk temp files, merged after all workers complete via `wait`
+  - Output: one consolidated error block appended to `$GLOBAL_LOG` (preserving ordering within each chunk) instead of per-file `log_error` calls
+
 ## [v02-00-08] - 2026-11-29
 
 ### Updated documentation
