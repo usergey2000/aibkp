@@ -1214,8 +1214,9 @@ main() {
 
     # Create log directory (keep previous global logs from other jobs)
     mkdir -p "${LOG_DIR}"
-    # Unique TMPDIR per run — prevents collisions between concurrent runs
-    export TMPDIR=$(mktemp -d "${LOG_DIR}/run_XXXXXX" 2>/dev/null || mktemp -d)
+    # Unique TMPDIR per run — timestamped name for predictability (lock prevents concurrent runs)
+    export TMPDIR="${LOG_DIR}/tmp-$(date +%s)"
+    mkdir -p "$TMPDIR"
     mkdir -p "$TMPDIR/tlogs"
     #
     # Clean task logs only; do not use rm to avoid /bin/rm: Argument list too long error

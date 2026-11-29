@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **tlogs moved under TMPDIR** — all 8 references updated from `$LOG_DIR/tlogs` to `$TMPDIR/tlogs`
 - **`analyse_logs()` temp dir** also uses `$TMPDIR` instead of `${LOG_DIR:-/tmp}`
 
+### Changed
+- **TMPDIR naming** — use `${LOG_DIR}/tmp-$(date +%s)` instead of `mktemp` random suffix for predictable names (lock prevents concurrent run collisions)
+
 ## [v02-00-08] - 2026-11-29
 
 ### Updated documentation
