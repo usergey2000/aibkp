@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Error lines collected in per-chunk temp files, merged after all workers complete via `wait`
   - Output: one consolidated error block appended to `$GLOBAL_LOG` (preserving ordering within each chunk) instead of per-file `log_error` calls
 
+## [v02-00-11] - 2026-11-29
+
+### Changed
+- **Unique per-run TMPDIR** — replace static `${LOG_DIR}/tmp` with `mktemp -d "${LOG_DIR}/run_XXXXXX"` for isolation between concurrent runs
+- **tlogs moved under TMPDIR** — all 8 references updated from `$LOG_DIR/tlogs` to `$TMPDIR/tlogs`
+- **`analyse_logs()` temp dir** also uses `$TMPDIR` instead of `${LOG_DIR:-/tmp}`
+
 ## [v02-00-08] - 2026-11-29
 
 ### Updated documentation
