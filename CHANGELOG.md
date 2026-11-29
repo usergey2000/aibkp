@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **2026-11-28** - Copy the global log (sum file) to `lastlog.sum` in LOG_DIR before compressing
   - `lastlog.sum` is now a plain-text copy of the global log, preserved uncompressed for quick inspection
 
+### Added
+- **2026-11-28** - Set `TMPDIR` to `${LOG_DIR}/tmp` so all temp file operations (mktemp, etc.) use the log directory's filesystem
+
 ### Changed
 - **2026-05-16** - Move `--dry-run` flag to rsync options before `run_worker_pool()`
   - `--dry-run` is now added to `rsync_opts` before building the task queue
