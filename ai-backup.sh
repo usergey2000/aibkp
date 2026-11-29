@@ -957,46 +957,111 @@ analyse_logs() {
 
     log_info "Scanning logs for errors..."
 
-    # Single pass through all logs: collect errors and count in one grep
-    local error_lines=()
+    # Collect all log files once (serial — fast metadata op)
+    local log_files=()
+    for f in "$log_dir"/*_*.log; do
+        [[ -f "$f" ]] && log_files+=("$f")
+    done
 
-    for log_file in "$log_dir"/*_*.log; do
-        [[ -f "$log_file" ]] || continue
+    if [[ ${#log_files[@]} -eq 0 ]]; then
+        log_info "No log files found to scan"
+        return 0
+    fi
 
-        # Count matches in one pass
-        local matches
-        matches=$(grep -ciE "rsync error:|error:" "$log_file" 2>/dev/null || true)
+    # Compute concurrency: 80% of available cores (min 1)
+    local cores
+    cores=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)
+    local workers=$(( cores * 80 / 100 ))
+    [[ $workers -lt 1 ]] && workers=1
 
-        if [[ "$matches" -gt 0 ]]; then
-            log_error "Errors found in $log_file ($matches match(es))"
-            error_count=$((error_count + matches))
-            # Append error lines to global log (extracted from the same grep above)
-            local file_error_lines
-            file_error_lines=$(grep -iE "rsync error:|error:" "$log_file" 2>/dev/null || true)
-            if [[ -n "$file_error_lines" ]]; then
-                while IFS= read -r line; do
-                    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [ERROR] $line" >> "$GLOBAL_LOG"
-                done <<< "$file_error_lines"
+    # Split log files into $workers chunks (at most) for parallel scanning
+    local chunk_count=$workers
+    local tmpdir
+    tmpdir=$(mktemp -d "${LOG_DIR:-/tmp}/analyse_XXXXXX" 2>/dev/null || mktemp -d)
+    # Initialise per-chunk count files
+    for (( chunk_idx = 0; chunk_idx < chunk_count; chunk_idx++ )); do
+        : > "$tmpdir/chunk_${chunk_idx}.cnt"
+    done
+
+    scan_chunk() {
+        local start=$1 end=$2
+        local local_count=0
+        local chunk_errors_file="$tmpdir/chunk_${start}_to_${end}.err"
+        : > "$chunk_errors_file"
+
+        for (( idx = start; idx < end; idx++ )); do
+            local f="${log_files[$idx]}"
+            local file_errors
+            file_errors=$(grep -ciE "rsync error:|error:" "$f" 2>/dev/null || true)
+            if [[ "${file_errors:-0}" -gt 0 ]]; then
+                grep -iE "rsync error:|error:" "$f" 2>/dev/null >> "$chunk_errors_file" || true
+                local_count=$((local_count + file_errors))
             fi
+        done
+
+        echo "$local_count" > "$tmpdir/chunk_${start}_to_${end}.cnt"
+
+        # Collect error lines from this chunk in a temp file (written serially)
+        if [[ -s "$chunk_errors_file" ]]; then
+            local merged="$tmpdir/merged_chunk_${start}_to_${end}"
+            while IFS= read -r line; do
+                echo "[$(date '+%Y-%m-%d %H:%M:%S')] [ERROR] $line" >> "$merged"
+            done < "$chunk_errors_file"
         fi
+
+        rm -f "$chunk_errors_file"
+    }
+
+    # Launch parallel workers — each handles a contiguous range of log files
+    local pids=()
+    local step=$(( (${#log_files[@]} + chunk_count - 1) / chunk_count ))
+    if [[ $step -lt 1 ]]; then step=1; fi
+    for (( chunk_idx = 0; chunk_idx < ${#log_files[@]}; chunk_idx += step )); do
+        local end=$(( chunk_idx + step ))
+        [[ $end -gt ${#log_files[@]} ]] && end=${#log_files[@]}
+        scan_chunk "$chunk_idx" "$end" &
+        pids+=($!)
+    done
+
+    # Wait for all workers — counts and merged temp files are written before exit
+    local any_error=0
+    for pid in "${pids[@]}"; do
+        wait "$pid" || true
+    done
+
+    # Sum per-chunk counts into global total, then write ONE consolidated block to GLOBAL_LOG
+    for cnt_file in "$tmpdir"/chunk_*_*.cnt; do
+        [[ -f "$cnt_file" ]] || continue
+        local c
+        c=$(cat "$cnt_file")
+        error_count=$((error_count + c))
     done
 
     if [[ $error_count -gt 0 ]]; then
         log_error "Found $error_count error(s) in backup logs"
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [ERROR] Error Summary: $error_count error(s) found in backup logs" >> "$GLOBAL_LOG"
+        any_error=1
+
+        # Append all collected error lines in one go (preserving worker ordering within each chunk)
+        for merged in "$tmpdir"/merged_chunk_*; do
+            [[ -f "$merged" ]] && cat "$merged" >> "$GLOBAL_LOG"
+        done
     else
         log_info "No errors found in backup logs"
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Error Summary: No errors found" >> "$GLOBAL_LOG"
     fi
 
-    # Remove clean logs; keep error logs for debugging
-    local safe_log_dir="$1"
-    for log_file in "${safe_log_dir}"/*_*.log; do
-        [[ -f "$log_file" ]] || continue
-        if [[ $(grep -ciE "rsync error:|error:" "$log_file" 2>/dev/null || true) -eq 0 ]]; then
-            rm -f "$log_file"
-        fi
-    done
+    # Clean up clean logs (zero errors)
+    if [[ $any_error -eq 1 ]]; then
+        for f in "${log_files[@]}"; do
+            local c
+            c=$(grep -ciE "rsync error:|error:" "$f" 2>/dev/null || true)
+            [[ "${c:-0}" -eq 0 ]] && rm -f "$f"
+        done
+    fi
+
+    # Clean up temp dir
+    rm -rf "$tmpdir"
 
     return $error_count
 }
