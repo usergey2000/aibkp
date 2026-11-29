@@ -10,8 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - **`--mtime N` parameter** — skip directories with mtime older than N days (default 0 = disabled) for backup tasks
   - Cutoff epoch computed in `run_worker_pool()` after task claiming, not at queue-build time (avoids stale data)
-  - Only intermediate levels (depth 1..max_depth-1) are filtered; root folder and max_depth targets always processed
-  - Root folder task (depth 0) included regardless of mtime
+  - Only intermediate levels (depth 1..max_depth-1) are filtered; root folder (depth 0) and max_depth targets always processed
+  - Guard against stale task files removed by other workers' cleanup phase
+  - Safe `stat -c%Y` fallback: nonexistent paths default to epoch 0 (oldest, always skipped)
+  - Defensive logging: basename fallback to full path for log messages on edge cases
 
 ## [v02-00-15] - 2026-11-29
 

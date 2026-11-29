@@ -912,13 +912,19 @@ run_worker_pool() {
 
         # Mtime filter: skip dirs older than cutoff (depth > 0, NOT at max_depth)
         if [[ -n "$mtime_cutoff" ]]; then
-            IFS='|' read -r task_level src_dir _ <<< "$(cat "${task_file%.processing}")"
-            if [[ "$task_level" != "$max_depth" ]]; then
+            local task_line="${task_file%.processing}"
+            [[ -f "$task_line" ]] || continue
+            IFS='|' read -r task_level src_dir _ <<< "$(cat "$task_line" 2>/dev/null)"
+            if [[ -n "$src_dir" ]] && [[ $task_level -gt 0 ]] && [[ "$task_level" != "$max_depth" ]]; then
                 local dir_mtime
-                dir_mtime=$(stat -c%Y "$src_dir" 2>/dev/null || echo 0)
+                dir_mtime=$(stat -c%Y "$src_dir" 2>/dev/null) || dir_mtime=0
+                if [[ -z "$dir_mtime" ]]; then dir_mtime=0; fi
+                local log_name
+                log_name=$(basename "$src_dir")
+                [[ -z "$log_name" ]] && log_name="$src_dir"
                 if [[ $dir_mtime -lt $mtime_cutoff ]]; then
-                    log_info "Skipping $(basename "$src_dir"): mtime $(date -d @$dir_mtime '+%Y-%m-%d %H:%M:%S') older than cutoff (mtime_days=$mtime_days)"
-                    rm -f "${task_file%.processing}" "${task_file%.processing}.log" 2>/dev/null || true
+                    log_info "Skipping '$log_name': mtime $(date -d @$dir_mtime '+%Y-%m-%d %H:%M:%S') older than cutoff (mtime_days=$mtime_days)"
+                    rm -f "$task_line" "${task_line}.log" 2>/dev/null || true
                     continue
                 fi
             fi
