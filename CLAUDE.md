@@ -11,7 +11,7 @@ This repository contains a parallel rsync backup system:
 ## Key Architecture
 
 **Three-phase execution:**
-1. **Expand** - Walks directory tree to build task queue (one task per directory up to --depth, plus root folder). Optionally splits tasks exceeding `--task-sizegb` using `chunk_subtree()` which groups immediate children by cumulative size and emits rsync include/exclude filters.
+1. **Expand** - Walks directory tree to build task queue (one task per directory up to --depth, plus root folder). Optionally splits tasks exceeding `--task-sizegb` or `--task-sizenf` using `chunk_subtree()` (by size) or `chunk_by_files()` (by file count), both grouping immediate children and emitting rsync include/exclude filters.
 2. **Pool** - Drives tasks through a controlled worker pool (max concurrency defined by --jobs)
 3. **Analyse** - Scans task logs for rsync errors, parsing both plain numbers and human-readable suffixes (K/M/G/T) from rsync `-h` output
 
@@ -35,7 +35,7 @@ This repository contains a parallel rsync backup system:
 
 ```bash
 # Run the Bash version
-./ai-backup.sh [--dry-run] [--jobs N] [--depth N] [--task-sizegb N]
+./ai-backup.sh [--dry-run] [--jobs N] [--depth N] [--task-sizegb N] [--task-sizenf N]
 
 # Validate syntax
 bash -n ai-backup.sh
@@ -52,6 +52,7 @@ bash -n ai-backup.sh
 | `--jobs N` | Number of parallel workers (default: 80% of available cores) |
 | `--depth N` | Maximum directory depth to process (auto-detected if omitted) |
 | `--task-sizegb N` | Split any task exceeding N GB into chunks of ≤ N GB each |
+| `--task-sizenf N` | Split any task with more than N files into chunks of ≤ N files each (complements --task-sizegb) |
 
 ## Configuration
 
@@ -60,6 +61,7 @@ Key environment/script constants:
 - `RSYNC_OPTS` - rsync flags: `-lptgoDzhHAs --delete-after -v --numeric-ids` (defaults include `-X` for xattrs, `-h` for human-readable output)
 - `WEEKDAY_FILTER` / `SATURDAY_FILTER` - Directory patterns to exclude based on day of week
 - `LOG_DIR` - Per-task logs: `${LOG_DIR:-./bkplog-${SCRIPT_NAME}}`
+- `TASK_SIZEGB` / `TASK_SIZENF` - Task splitting thresholds (default `0` = disabled; override via env var or CLI)
 
 ## Log filenames
 
@@ -78,8 +80,23 @@ When `--task-sizegb N` is specified, any task whose content exceeds N GB is spli
 - **`chunk_subtree()`** groups immediate children by cumulative size (first-fit decreasing), each chunk bounded to ≤ N GB
 - A single file larger than the threshold gets its own chunk regardless of size
 - Each chunk emits an rsync include/exclude filter line for its assigned children
-- Sub-tasks are flagged in log output as `CHUNKED subtask`
+- Sub-tasks are flagged in log output as `CHUNKED subtask` (marked with `GB`)
 - The original task is removed; replaced by N filtered subtasks in the queue
+
+## Task splitting (--task-sizenf)
+
+When `--task-sizenf N` is specified, any task with more than N files is split into subtasks:
+
+- **`chunk_by_files()`** counts all files in each immediate child's subtree, groups by cumulative file count (first-fit decreasing), each chunk bounded to ≤ N files
+- Sub-tasks are flagged in log output as `CHUNKED subtask` (marked with `NF`)
+- The original task is removed; replaced by N filtered subtasks in the queue
+
+## Task splitting (combined)
+
+Both splitting mechanisms can run independently or together:
+
+- GB splitting runs first, then NF on remaining tasks in the queue; both passes are independent threshold checks
+- Each mechanism uses distinct markers (`GB` / `NF`) so workers report which path split them
 
 ## Notes
 
