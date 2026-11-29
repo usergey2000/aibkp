@@ -819,6 +819,15 @@ run_worker_pool() {
     local log_dir="$3"
     local max_depth="$4"
     local rsync_opts="$5"
+    local mtime_days="${6:-0}"
+
+    # Compute mtime cutoff epoch if requested (only subdirs at depth > 0 are filtered)
+    local mtime_cutoff=""
+    if [[ "$mtime_days" -gt 0 ]]; then
+        local now_s
+        now_s=$(date +%s)
+        mtime_cutoff=$((now_s - mtime_days * 86400))
+    fi
 
     # Track failed tasks for the caller
     local -a failed_tasks=()
@@ -899,6 +908,20 @@ run_worker_pool() {
             # Task was already claimed by another process, wait briefly
             sleep 0.05
             continue
+        fi
+
+        # Mtime filter: skip dirs older than cutoff (depth > 0, NOT at max_depth)
+        if [[ -n "$mtime_cutoff" ]]; then
+            IFS='|' read -r task_level src_dir _ <<< "$(cat "${task_file%.processing}")"
+            if [[ "$task_level" != "$max_depth" ]]; then
+                local dir_mtime
+                dir_mtime=$(stat -c%Y "$src_dir" 2>/dev/null || echo 0)
+                if [[ $dir_mtime -lt $mtime_cutoff ]]; then
+                    log_info "Skipping $(basename "$src_dir"): mtime $(date -d @$dir_mtime '+%Y-%m-%d %H:%M:%S') older than cutoff (mtime_days=$mtime_days)"
+                    rm -f "${task_file%.processing}" "${task_file%.processing}.log" 2>/dev/null || true
+                    continue
+                fi
+            fi
         fi
 
         # Start task in background
@@ -1091,7 +1114,7 @@ trap handle_signal INT TERM
 
 usage() {
     cat <<EOF
-Usage: $0 [--dry-run] [--jobs N] [--depth N] [--task-sizegb N] [--task-sizenf N]
+Usage: $0 [--dry-run] [--jobs N] [--depth N] [--task-sizegb N] [--task-sizenf N] [--mtime N]
 
 Options:
     --dry-run         Show what would be done without making changes
@@ -1099,6 +1122,7 @@ Options:
     --depth N         Maximum directory depth to process (default: calculated from source)
     --task-sizegb N   Split large tasks into chunks of at most N GB (default: no splitting)
     --task-sizenf N   Split large tasks into chunks of at most N files (default: no splitting)
+    --mtime N         Skip directories with mtime older than N days (0 = disabled, default)
     --help            Show this help message
 
 Configuration (environment variables):
@@ -1158,6 +1182,7 @@ main() {
     local depth_specified="false"
     local task_size_gb="$TASK_SIZEGB"
     local task_size_nf="$TASK_SIZENF"
+    local mtime_days=0
     local cmd_args="$*"
 
     # Parse arguments
@@ -1193,6 +1218,14 @@ main() {
                 task_size_nf="$2"
                 if [[ $task_size_nf -le 0 ]]; then
                     log_error "Task size by file count must be a positive integer"
+                    exit 1
+                fi
+                shift 2
+                ;;
+            --mtime)
+                mtime_days="$2"
+                if [[ $mtime_days -lt 0 ]]; then
+                    log_error "Mtime must be a non-negative integer (days, 0 = disabled)"
                     exit 1
                 fi
                 shift 2
@@ -1234,6 +1267,9 @@ main() {
     fi
     if [[ $task_size_nf -gt 0 ]]; then
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] TASK_SIZENF=$task_size_nf (tasks will be split by file count)" >> "$GLOBAL_LOG"
+    fi
+    if [[ $mtime_days -gt 0 ]]; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] MTIME=$mtime_days (skip directories older than $mtime_days days)" >> "$GLOBAL_LOG"
     fi
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Command: $0 $cmd_args" >> "$GLOBAL_LOG"
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] --------------------------" >> "$GLOBAL_LOG"
@@ -1315,7 +1351,7 @@ main() {
             log_info "Built task queue with $task_count tasks"
 
             # Run worker pool and track errors
-            if ! run_worker_pool "$task_queue" "$jobs" "$TMPDIR/tlogs" "$depth" "$rsync_opts"; then
+            if ! run_worker_pool "$task_queue" "$jobs" "$TMPDIR/tlogs" "$depth" "$rsync_opts" "$mtime_days"; then
                 had_pool_errors=1
             fi
 

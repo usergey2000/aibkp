@@ -5,20 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [v02-00-09] - 2026-11-29
+## [v02-00-16] - 2026-11-29
+
+### Added
+- **`--mtime N` parameter** — skip directories with mtime older than N days (default 0 = disabled) for backup tasks
+  - Cutoff epoch computed in `run_worker_pool()` after task claiming, not at queue-build time (avoids stale data)
+  - Only intermediate levels (depth 1..max_depth-1) are filtered; root folder and max_depth targets always processed
+  - Root folder task (depth 0) included regardless of mtime
+
+## [v02-00-15] - 2026-11-29
+
+### Fixed
+- **`analyse_logs()` clean log deletion gated by `$any_error`** — zero-error logs were never removed on successful runs; now cleanup runs unconditionally, keeping only error logs for debugging
+- **Redundant grep pass to identify clean logs** — workers now write clean filenames to per-chunk temp lists during the scan phase; post-scan deletes use those lists via `xargs -a`, eliminating a second full scan
+
+## [v02-00-14] - 2026-11-29
 
 ### Changed
-- **WEEKDAY_FILTER**: Added `aard` alongside existing `climlab_scratch` — weekdays now exclude both directories
-- **SATURDAY_FILTER**: Replaced magic number `314159027` with explicit `aard` pattern for clarity
-- **Unreleased section**: Added commented-out `BACKUP_JOBS` fallback entry pointing to lustre archive path
-
-## [v02-00-10] - 2026-11-29
+- **Unique per-run TMPDIR** — replace static `${LOG_DIR}/tmp` with `mktemp -d "${LOG_DIR}/run_XXXXXX"` for isolation between concurrent runs
+- **tlogs moved under TMPDIR** — all 8 references updated from `$LOG_DIR/tlogs` to `$TMPDIR/tlogs`
+- **`analyse_logs()` temp dir** also uses `$TMPDIR` instead of `${LOG_DIR:-/tmp}`
 
 ### Changed
-- **`analyse_logs()` performance** — parallelize log scanning using 80% of available cores (matching the worker pool strategy)
-  - Log files split into N contiguous chunks (N = 80% of nproc), each scanned by a background `grep -c` / `grep -i` worker
-  - Error lines collected in per-chunk temp files, merged after all workers complete via `wait`
-  - Output: one consolidated error block appended to `$GLOBAL_LOG` (preserving ordering within each chunk) instead of per-file `log_error` calls
+- **TMPDIR naming** — use `${LOG_DIR}/tmp-$(date +%s)` instead of `mktemp` random suffix for predictable names (lock prevents concurrent run collisions)
+
+## [v02-00-13] - 2026-11-29
+
+### Added
+- **`--mtime N` parameter** — skip directories with mtime older than N days (default 0 = disabled); only intermediate subdirs filtered, root task at depth 0 always included; cutoff computed as `now - days * 86400`, logged in GLOBAL_LOG
+
+## [v02-00-12] - 2026-11-29
+
+### Fixed
+- **`analyse_logs()` clean log deletion gated by `$any_error`** — zero-error logs were never removed on successful runs; now cleanup runs unconditionally, keeping only error logs for debugging
+- **Redundant grep pass to identify clean logs** — workers now write clean filenames to per-chunk temp lists during the scan phase; post-scan deletes use those lists via `xargs -a`, eliminating a second full scan
 
 ## [v02-00-11] - 2026-11-29
 
@@ -30,11 +50,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **TMPDIR naming** — use `${LOG_DIR}/tmp-$(date +%s)` instead of `mktemp` random suffix for predictable names (lock prevents concurrent run collisions)
 
-## [v02-00-12] - 2026-11-29
+## [v02-00-10] - 2026-11-29
 
-### Fixed
-- **`analyse_logs()` clean log deletion gated by `$any_error`** — zero-error logs were never removed on successful runs; now cleanup runs unconditionally, keeping only error logs for debugging
-- **Redundant grep pass to identify clean logs** — workers now write clean filenames to per-chunk temp lists during the scan phase; post-scan deletes use those lists via `xargs -a`, eliminating a second full scan
+### Changed
+- **`analyse_logs()` performance** — parallelize log scanning using 80% of available cores (matching the worker pool strategy)
+  - Log files split into N contiguous chunks (N = 80% of nproc), each scanned by a background `grep -c` / `grep -i` worker
+  - Error lines collected in per-chunk temp files, merged after all workers complete via `wait`
+  - Output: one consolidated error block appended to `$GLOBAL_LOG` (preserving ordering within each chunk) instead of per-file `log_error` calls
+
+## [v02-00-09] - 2026-11-29
+
+### Changed
+- **WEEKDAY_FILTER**: Added `aard` alongside existing `climlab_scratch` — weekdays now exclude both directories
+- **SATURDAY_FILTER**: Replaced magic number `314159027` with explicit `aard` pattern for clarity
+- **Unreleased section**: Added commented-out `BACKUP_JOBS` fallback entry pointing to lustre archive path
 
 ## [v02-00-08] - 2026-11-29
 
@@ -169,13 +198,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **2026-05-01T23:34:12** - `cf85d36` - Rename DEFAULT_JOBS to MAX_JOBS
 
 ### Changed
-- **2026-05-01T23:20:45** - `4990733` - Cap --jobs to DEFAULT_JOBS when specified value exceeds it
+- **2026-05-01T23:20:53** - `4990733` - Cap --jobs to DEFAULT_JOBS when specified value exceeds it
 
 ### Changed
 - **2026-05-01T23:14:20** - `ae7fa31` - Remove cap on DEFAULT_JOBS
 
 ### Changed
-- **2026-05-01T23:11:39** - `e500581` - Calculate DEFAULT_JOBS from minimum cores across all hosts
+- **2026-05-01T23:11:39** - `e500581` - Calculate DEFAULT_JOBS from minimum cores across all hosts in BACKUP_JOBS
 
 ### Changed
 - **2026-05-01T22:59:54** - `3f64ab3` - Update CLAUDE.md: rename script to ai-backup.sh
@@ -199,10 +228,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **2026-05-01T17:38:25** - `bd87743` - Update build_task_queue to include all subfolders up to specified depth
 
 ### Changed
-- **2026-05-01T17:20:36** - `8b9bab0` - Fix calculate_depth to find max depth of entire tree
+- **2026-05-01T17:20:30** - `8b9bab0` - Fix calculate_depth to find max depth of entire tree
 
 ### Changed
-- **2026-05-01T16:52:48** - `4c85088` - Add error check summary to global log
+- **2026-05-01T16:52:40** - `4c85088` - Add error check summary to global log
 
 ### Changed
 - **2026-05-01T16:50:41** - `82bbfa2` - Log job start/end time, command line and BACKUP_JOBS to global log
@@ -235,7 +264,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **2026-05-01T15:58:19** - `df88ed1` - Change BACKUP_JOBS separator from : to |
 
 ### Added
-- **2026-05-01T15:53:29** - `f89a2de` - Add create_test_data.sh description to README
+- **2026-05-01T15:53:29** - `f89a2de` - Add admin notification on lock conflict
 
 ### Added
 - **2026-05-01T15:52:29** - `236ce43` - Add note about not committing test folders
@@ -247,7 +276,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **2026-05-01T15:46:22** - `8e90ed1` - Update create_test_data.sh to create README in test_data root
 
 ### Changed
-- **2026-05-01T15:24:00** - `9f41db7` - Update default BACKUP_JOBS
+- **2026-05-01T15:24:00** - `9f4a1b7` - Update default BACKUP_JOBS
 
 ### Added
 - **2026-05-01T15:14:59** - `934a627` - Support remote backup destinations (remoteserver:path format)
