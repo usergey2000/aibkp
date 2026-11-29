@@ -35,6 +35,8 @@ Run with: `./create_test_data.sh`
 | `LOG_DIR` | Per-task logs directory (default: `./bkplog`) |
 | `TASK_SIZEGB` | Chunk size threshold in GB (default: `0`; set to a positive value to enable chunking) |
 | `TASK_SIZENF` | Maximum files per chunk (default: `0`; set to a positive value to enable file-count chunking) |
+| `WEEKDAY_FILTER` | Directory patterns to exclude on weekdays (default: `aard|climlab_scratch`) |
+| `SATURDAY_FILTER` | Directory pattern to exclude on Saturday (default: `aard`) |
 
 ## Usage
 
