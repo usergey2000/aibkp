@@ -37,6 +37,9 @@ RSYNC_OPTS="-lptgoDzhHAs --delete-after -v --numeric-ids"
 # Maximum task size in GB before chunking (0 = disabled; override via env var or --task-sizegb)
 TASK_SIZEGB="${TASK_SIZEGB:-0}"
 
+# Maximum number of files per chunk when splitting (0 = disabled; override via env var)
+TASK_SIZENF="${TASK_SIZENF:-0}"
+
 SCRIPT_NAME=$(basename "$0" .sh)
 
 # Directory patterns to exclude (weekdays vs Saturday)
@@ -307,6 +310,7 @@ build_task_queue() {
     local task_dir="$4"
     local rsync_opts="$5"
     local task_size_gb="${6:-0}"  # optional: max GB per chunk (0 = no splitting)
+    local task_size_nf="${7:-0}"  # optional: max files per chunk (0 = no splitting)
 
     # Create a task directory with unique task files
     rm -rf "$task_dir"
@@ -399,6 +403,50 @@ build_task_queue() {
                 local split_task="${task_dir}/task_$(printf '%06d' $task_id)"
                 task_id=$((task_id + 1))
                 # Write: level|src|dest|rsync_opts_with_filter|task_size_gb
+                echo "${t_level}|${t_src}|${t_dest}|${rsync_opts} ${filter_line}|-1" > "$split_task"
+            done <<< "$chunk_lines"
+        done < <(find "$task_dir" -name "task_*" -type f 2>/dev/null | sort)
+    fi
+
+    # Post-process: split any tasks with too many files (by file count threshold)
+    if [[ "$task_size_nf" -gt 0 ]]; then
+        while IFS= read -r task_file; do
+            [[ -f "$task_file" ]] || continue
+            local task_line
+            task_line=$(cat "$task_file")
+            local t_src t_dest t_level
+            IFS='|' read -r t_level t_src t_dest _ <<< "$task_line"
+
+            # Count files in this task's subtree (immediate children only)
+            local total_files=0
+            if [[ -d "$t_src" ]]; then
+                total_files=$(find "$t_src" -maxdepth 1 \( -type f -o -type d \) | wc -l)
+            fi
+
+            if [[ $total_files -le $task_size_nf ]]; then
+                continue  # no splitting needed for this task
+            fi
+
+            # Get include/exclude filter lines from chunk_by_files; capture split count on stderr
+            local chunk_lines num_chunks
+            local tmp_split_count
+            tmp_split_count=$(mktemp)
+            chunk_lines=$(chunk_by_files "$t_src" "$task_size_nf" 2>"$tmp_split_count") || true
+            num_chunks=$(grep -oP '__split__:\K[0-9]+' "$tmp_split_count" 2>/dev/null || echo 0)
+            rm -f "$tmp_split_count"
+            if [[ $num_chunks -le 1 ]]; then
+                continue  # nothing to split into
+            fi
+
+            # Remove original task and create split tasks with include/exclude filters
+            rm -f "$task_file"
+            local chunk_idx=0
+            while IFS= read -r filter_line; do
+                [[ -z "$filter_line" ]] && continue
+                ((chunk_idx++)) || true
+                local split_task="${task_dir}/task_$(printf '%06d' $task_id)"
+                task_id=$((task_id + 1))
+                # Write: level|src|dest|rsync_opts_with_filter|-1
                 echo "${t_level}|${t_src}|${t_dest}|${rsync_opts} ${filter_line}|-1" > "$split_task"
             done <<< "$chunk_lines"
         done < <(find "$task_dir" -name "task_*" -type f 2>/dev/null | sort)
@@ -526,7 +574,113 @@ chunk_subtree() {
     return $((num_chunks - 1))
 }
 
-# Track failed tasks within this pool run
+# chunk_by_files -- split a directory's content by maximum number of files per chunk
+# Walks all immediate children in a source tree, groups them into chunks
+# so each chunk transfers at most max_files worth of data.
+# Returns the number of new task lines written to stdout (each line is an
+# rsync include/exclude filter list separated by "|").
+chunk_by_files() {
+    local src_dir="$1"
+    local max_files="$2"
+
+    # Collect total size for each immediate child directory or file
+    local tmp_sizes
+    tmp_sizes=$(mktemp)
+
+    local children
+    children=$(find "$src_dir" -maxdepth 1 -not -path "$src_dir" \( -type f -o -type d \) -print0 2>/dev/null)
+    if [[ -z "$children" ]]; then
+        rm -f "$tmp_sizes"
+        return 0
+    fi
+
+    # Build array of "name|file_count" per immediate child
+    while IFS= read -r -d '' child; do
+        [[ "$child" == "$src_dir" ]] && continue
+        local fcount=0
+        if [[ -f "$child" ]]; then
+            fcount=1
+        elif [[ -d "$child" ]]; then
+            # Count all files in subtree (not limited to maxdepth 1)
+            fcount=$(find "$child" -type f 2>/dev/null | wc -l)
+        fi
+        printf '%s\t%s\n' "$(basename "$child")" "$fcount" >> "$tmp_sizes"
+    done < <(find "$src_dir" -maxdepth 1 -not -path "$src_dir" \( -type f -o -type d \) -print0 2>/dev/null)
+
+    local total_files=0
+    while IFS=$'\t' read -r _name sz; do
+        total_files=$((total_files + sz))
+    done < "$tmp_sizes"
+
+    if [[ $total_files -le $max_files ]]; then
+        rm -f "$tmp_sizes"
+        return 0  # no splitting needed
+    fi
+
+    local num_chunks=$(( (total_files + max_files - 1) / max_files ))
+
+    # Group child names into chunks via cumulative file count accumulation
+    local tmp_chunks
+    tmp_chunks=$(mktemp)
+    for ((c=0; c<num_chunks; c++)); do
+        echo "" >> "$tmp_chunks"
+    done
+
+    # Assign each child to a chunk: fits in current, or overflows to next
+    local acc=0 chunk_idx=0
+    while IFS=$'\t' read -r name fcount; do
+        if [[ $acc -eq 0 ]]; then
+            acc=$fcount
+        elif [[ $((acc + fcount)) -le $max_files ]]; then
+            acc=$((acc + fcount))
+        else
+            ((chunk_idx++)) || true
+            acc=$fcount
+        fi
+        echo "$src_dir/$name" >> "${tmp_chunks}.${chunk_idx}"
+    done < "$tmp_sizes"
+
+    rm -f "$tmp_sizes"
+
+    # Output one rsync filter line per chunk, then return number of new tasks (num_chunks-1)
+    for ((c=0; c<num_chunks; c++)); do
+        local chunk_file="${tmp_chunks}.${c}"
+        [[ -f "$chunk_file" ]] || continue
+
+        local include_list=""
+        local entries
+        entries=$(cat "$chunk_file")
+        while IFS= read -r entry; do
+            [[ -z "$entry" ]] && continue
+            local base
+            base=$(basename "$entry")
+            local parent_dir
+            parent_dir=$(dirname "$entry" | sed "s|^${src_dir}/\?.*|.|")
+
+            # Ensure "." is always first include for traversal
+            if [[ $c -eq 0 ]]; then
+                include_list="./"
+            fi
+
+            if [[ "$parent_dir" == "." ]]; then
+                include_list="${include_list} --include='${base}'"
+            else
+                # Need parent path components so rsync can descend
+                include_list="${include_list} --include='${parent_dir}' --include='${parent_dir}/${base}/'"
+            fi
+
+            if [[ -d "$entry" ]]; then
+                include_list="${include_list} --exclude='*'"
+            fi
+        done <<< "$entries"
+
+        echo " ${include_list}"
+    done
+
+    rm -f "${tmp_chunks}" "${tmp_chunks}".*
+    echo "__split__:${num_chunks}" >&2
+    return $((num_chunks - 1))
+}
 FAILED_TASKS=""
 ERROR_COUNT=0
 
@@ -864,13 +1018,14 @@ trap handle_signal INT TERM
 
 usage() {
     cat <<EOF
-Usage: $0 [--dry-run] [--jobs N] [--depth N] [--task-sizegb N]
+Usage: $0 [--dry-run] [--jobs N] [--depth N] [--task-sizegb N] [--task-sizenf N]
 
 Options:
     --dry-run         Show what would be done without making changes
     --jobs N          Number of parallel workers (default: $MAX_JOBS)
     --depth N         Maximum directory depth to process (default: calculated from source)
     --task-sizegb N   Split large tasks into chunks of at most N GB (default: no splitting)
+    --task-sizenf N   Split large tasks into chunks of at most N files (default: no splitting)
     --help            Show this help message
 
 Configuration (environment variables):
@@ -929,6 +1084,7 @@ main() {
     local depth=""
     local depth_specified="false"
     local task_size_gb="$TASK_SIZEGB"
+    local task_size_nf="$TASK_SIZENF"
     local cmd_args="$*"
 
     # Parse arguments
@@ -956,6 +1112,14 @@ main() {
                 task_size_gb="$2"
                 if [[ $task_size_gb -le 0 ]]; then
                     log_error "Task size must be a positive integer (GB)"
+                    exit 1
+                fi
+                shift 2
+                ;;
+            --task-sizenf)
+                task_size_nf="$2"
+                if [[ $task_size_nf -le 0 ]]; then
+                    log_error "Task size by file count must be a positive integer"
                     exit 1
                 fi
                 shift 2
@@ -995,6 +1159,9 @@ main() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] MAX_JOBS=$MAX_JOBS" >> "$GLOBAL_LOG"
     if [[ $task_size_gb -gt 0 ]]; then
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] TASK_SIZEGB=$task_size_gb (tasks will be split into chunks)" >> "$GLOBAL_LOG"
+    fi
+    if [[ $task_size_nf -gt 0 ]]; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] TASK_SIZENF=$task_size_nf (tasks will be split by file count)" >> "$GLOBAL_LOG"
     fi
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Command: $0 $cmd_args" >> "$GLOBAL_LOG"
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] --------------------------" >> "$GLOBAL_LOG"
@@ -1066,10 +1233,10 @@ main() {
                 log_info "Added --dry-run to rsync options"
             fi
 
-            # Build task queue (pass task_size_gb for splitting)
+            # Build task queue (pass task_size_gb and task_size_nf for splitting)
             local task_queue
             task_queue=$(mktemp -d)
-            build_task_queue "$src" "$dest" "$depth" "$task_queue" "$rsync_opts" "$task_size_gb"
+            build_task_queue "$src" "$dest" "$depth" "$task_queue" "$rsync_opts" "$task_size_gb" "$task_size_nf"
 
             local task_count
             task_count=$(find "$task_queue" -name "task_*" -type f 2>/dev/null | wc -l)
