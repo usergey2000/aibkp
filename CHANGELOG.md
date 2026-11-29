@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v02-00-08] - 2026-11-29
+
+### Updated documentation
+- **CLAUDE.md**: Added `TASK_SIZENF` to Expand phase, CLI table, Configuration section, and new Task splitting (--task-sizenf) + combined sections
+- **README.md**: Added `--task-sizenf` to Features, Configuration table, Usage examples (including combined GB+NF), and CLI options; corrected `TASK_SIZEGB` default from `100` to `0`
+
 ## [v02-00-07] - 2026-11-29
 
 ### Added
