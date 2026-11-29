@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v02-00-09] - 2026-11-29
+
+### Changed
+- **WEEKDAY_FILTER**: Added `aard` alongside existing `climlab_scratch` — weekdays now exclude both directories
+- **SATURDAY_FILTER**: Replaced magic number `314159027` with explicit `aard` pattern for clarity
+- **Unreleased section**: Added commented-out `BACKUP_JOBS` fallback entry pointing to lustre archive path
+
 ## [v02-00-08] - 2026-11-29
 
 ### Updated documentation

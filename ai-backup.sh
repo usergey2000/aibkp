@@ -29,6 +29,7 @@ fi
 if [[ ${#BACKUP_JOBS[@]} -eq 0 ]]; then
     #BACKUP_JOBS=("./test_data|localhost:$PWD/test_remote_backup/test_data")
     BACKUP_JOBS=("./test_data|$PWD/test_remote_backup/test_data")
+    #BACKUP_JOBS=("/lstr/sahara/archive/metis_home/serguei4|/scratch/aibkp/serguei4")
 fi
 
 # rsync flags
@@ -43,8 +44,8 @@ TASK_SIZENF="${TASK_SIZENF:-0}"
 SCRIPT_NAME=$(basename "$0" .sh)
 
 # Directory patterns to exclude (weekdays vs Saturday)
-WEEKDAY_FILTER="climlab_scratch"
-SATURDAY_FILTER="314159027"
+WEEKDAY_FILTER="aard|climlab_scratch"
+SATURDAY_FILTER="aard"
 
 # Log directory - default to user's home if not explicitly set
 LOG_DIR="${LOG_DIR:-/local/home/root/lstrbkp/bkplog-${SCRIPT_NAME}}"
