@@ -372,7 +372,7 @@ build_task_queue() {
             # Calculate total size of content in this task's subtree
             local total_content=0
             if [[ -d "$t_src" ]]; then
-                total_content=$(find "$t_src" -type f -exec stat -c%s {} + 2>/dev/null | awk '{s+=$1} END {print s+0}')
+                total_content=$(find "$t_src" -maxdepth 1 -type f -exec stat -c%s {} + 2>/dev/null | awk '{s+=$1} END {print s+0}')
             fi
 
             if [[ $total_content -le $max_bytes ]]; then
