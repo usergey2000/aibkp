@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **2026-11-28** - Set `TMPDIR` to `${LOG_DIR}/tmp` so all temp file operations (mktemp, etc.) use the log directory's filesystem
 
 ### Changed
+- **2026-11-28** - Rename task logs from `{src_dir_basename}_{TSgb}.log` to `{task_filename}_{TSgb}.log` (e.g. `task_0042_5gb.log`)
+  - Logs now use the queue task ID as identifier instead of the source directory basename, preventing collisions when different subdirectories share the same name
+  - Each log file is directly traceable to its corresponding queue entry
+
+### Changed
 - **2026-05-16** - Move `--dry-run` flag to rsync options before `run_worker_pool()`
   - `--dry-run` is now added to `rsync_opts` before building the task queue
   - Removed `dry_run` parameter from `run_worker_pool()` and `process_task()` functions

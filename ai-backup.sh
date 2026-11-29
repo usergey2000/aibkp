@@ -548,13 +548,11 @@ process_task() {
     # Handle both task_XXX and task_XXX.processing naming
     local worker_id="${task_basename%.processing}"
     worker_id="${worker_id#task_}"
-
-    # Calculate base name from source directory (used in log filename)
-    local src_base
-    src_base=$(basename "$src")
+    # Clean task filename (e.g. task_000042) used for log naming
+    local task_filename="${task_basename%.processing}"
 
     # Initial log file used during rsync execution (renamed after transfer size is known)
-    local tmp_log="$log_dir/${src_base}_${worker_id}.tmp.log"
+    local tmp_log="$log_dir/${task_filename}.tmp.log"
 
     # Parse destination once and cache the result
     local remote_host="" remote_path="" is_remote=0
@@ -640,14 +638,14 @@ process_task() {
         ts_gb="0"
     fi
 
-    # Final log filename: basename_TSgb.log (e.g. test_data_2gb.log)
-    local final_log="$log_dir/${src_base}_${ts_gb}gb.log"
+    # Final log filename: taskfilename_TSgb.log (e.g. task_000042_5gb.log)
+    local final_log="$log_dir/${task_filename}_${ts_gb}gb.log"
 
     # If tmp_log exists, rename it to the final name; otherwise create empty log
     if [[ -s "$tmp_log" ]]; then
         mv "$tmp_log" "$final_log"
     else
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] ${src_base}_${ts_gb}gb  bytes_transferred=$bytes_transferred ($ts_gb GB)" > "$final_log"
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] ${task_filename}_${ts_gb}gb  bytes_transferred=$bytes_transferred ($ts_gb GB)" > "$final_log"
     fi
 
     # Propagate exit code so caller's wait() picks it up

@@ -63,13 +63,13 @@ Key environment/script constants:
 
 ## Log filenames
 
-Each task produces a log file named `{basename}_{ts_gb}gb.log`:
+Each task produces a log file named `{task_filename}_{TSgb}.log`:
 
-- `{basename}` is the source directory name (e.g., `test_data`, `.hidden_d5`)
-- `{ts_gb}` is the transfer size in GB, rounded to the nearest integer (literal `gb` suffix)
+- `{task_filename}` is the queue task ID (e.g., `task_0042`)
+- `{TS}` is the transfer size in GB, rounded to the nearest integer (literal `gb` suffix)
 - The script parses both plain bytes and rsync `-h` human-readable suffixes (K/M/G/T)
 
-Example: `test_data_2gb.log` (2 GB transferred)
+Example: `task_0042_5gb.log` (5 GB transferred)
 
 ## Task splitting (--task-sizegb)
 

@@ -8,7 +8,7 @@ A parallel rsync backup system that backs up directory trees using parallel work
 - **Parallel workers**: Controlled concurrency via `--jobs` option (maximum concurrent rsync operations)
 - **Automatic depth detection**: Calculates max depth of source directories with README files
 - **Task size splitting**: Splits tasks exceeding a threshold into sub-chunks via `--task-sizegb N`
-- **Log filenames**: Each task produces `{basename}_{ts_gb}gb.log` (e.g., `test_data_2gb.log`)
+- **Log filenames**: Each task produces `{task_filename}_{TSgb}.log` (e.g., `task_0042_5gb.log`)
 - **Filter support**: Different exclude patterns for weekdays vs Saturday
 - **Lock mechanism**: Prevents concurrent runs
 - **Log analysis**: Scans task logs for rsync errors (parses both plain numbers and human-readable sizes like K/M/G/T)
@@ -65,10 +65,10 @@ Run with: `./create_test_data.sh`
 
 ## Log filenames
 
-Each backup task produces a log file named `{basename}_{ts_gb}gb.log`:
+Each backup task produces a log file named `{task_filename}_{TSgb}.log`:
 
-- `{basename}` is the source directory name (e.g., `test_data`, `.hidden_d5`)
-- `{ts_gb}` is the transfer size in GB, rounded to the nearest integer (literal `gb` suffix)
+- `{task_filename}` is the queue task ID (e.g., `task_0042`)
+- `{TS}` is the transfer size in GB, rounded to the nearest integer (literal `gb` suffix)
 
 ## Examples
 
