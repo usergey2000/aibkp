@@ -312,6 +312,7 @@ build_task_queue() {
     local rsync_opts="$5"
     local task_size_gb="${6:-0}"  # optional: max GB per chunk (0 = no splitting)
     local task_size_nf="${7:-0}"  # optional: max files per chunk (0 = no splitting)
+    local mtime_cutoff="${8:-}"   # optional: epoch cutoff — skip directories older than this
 
     # Create a task directory with unique task files
     rm -rf "$task_dir"
@@ -348,6 +349,15 @@ build_task_queue() {
 
         # Only include directories up to and including the specified depth
         if [[ $rel_depth -le $depth ]]; then
+            # Mtime filter: skip directories older than cutoff (only for subdirs, depth > 0)
+            if [[ -n "$mtime_cutoff" ]] && [[ $rel_depth -gt 0 ]]; then
+                local dir_mtime
+                dir_mtime=$(stat -c%Y "$dir" 2>/dev/null || echo 0)
+                if [[ $dir_mtime -lt $mtime_cutoff ]]; then
+                    continue
+                fi
+            fi
+
             # Ensure dest_path has proper path separator
             local dest_path
             if [[ "$rel_path" == "" ]]; then
@@ -1091,7 +1101,7 @@ trap handle_signal INT TERM
 
 usage() {
     cat <<EOF
-Usage: $0 [--dry-run] [--jobs N] [--depth N] [--task-sizegb N] [--task-sizenf N]
+Usage: $0 [--dry-run] [--jobs N] [--depth N] [--task-sizegb N] [--task-sizenf N] [--mtime N]
 
 Options:
     --dry-run         Show what would be done without making changes
@@ -1099,6 +1109,7 @@ Options:
     --depth N         Maximum directory depth to process (default: calculated from source)
     --task-sizegb N   Split large tasks into chunks of at most N GB (default: no splitting)
     --task-sizenf N   Split large tasks into chunks of at most N files (default: no splitting)
+    --mtime N         Skip directories with mtime older than N days (0 = disabled, default)
     --help            Show this help message
 
 Configuration (environment variables):
@@ -1158,6 +1169,7 @@ main() {
     local depth_specified="false"
     local task_size_gb="$TASK_SIZEGB"
     local task_size_nf="$TASK_SIZENF"
+    local mtime_days=0
     local cmd_args="$*"
 
     # Parse arguments
@@ -1193,6 +1205,14 @@ main() {
                 task_size_nf="$2"
                 if [[ $task_size_nf -le 0 ]]; then
                     log_error "Task size by file count must be a positive integer"
+                    exit 1
+                fi
+                shift 2
+                ;;
+            --mtime)
+                mtime_days="$2"
+                if [[ $mtime_days -lt 0 ]]; then
+                    log_error "Mtime must be a non-negative integer (days, 0 = disabled)"
                     exit 1
                 fi
                 shift 2
@@ -1234,6 +1254,13 @@ main() {
     fi
     if [[ $task_size_nf -gt 0 ]]; then
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] TASK_SIZENF=$task_size_nf (tasks will be split by file count)" >> "$GLOBAL_LOG"
+    fi
+    local mtime_cutoff=""
+    if [[ $mtime_days -gt 0 ]]; then
+        local now_s
+        now_s=$(date +%s)
+        mtime_cutoff=$((now_s - mtime_days * 86400))
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] MTIME=$mtime_days (skip directories older than $mtime_days days, cutoff epoch=$mtime_cutoff)" >> "$GLOBAL_LOG"
     fi
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Command: $0 $cmd_args" >> "$GLOBAL_LOG"
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] --------------------------" >> "$GLOBAL_LOG"
@@ -1308,7 +1335,7 @@ main() {
             # Build task queue (pass task_size_gb and task_size_nf for splitting)
             local task_queue
             task_queue=$(mktemp -d)
-            build_task_queue "$src" "$dest" "$depth" "$task_queue" "$rsync_opts" "$task_size_gb" "$task_size_nf"
+            build_task_queue "$src" "$dest" "$depth" "$task_queue" "$rsync_opts" "$task_size_gb" "$task_size_nf" "$mtime_cutoff"
 
             local task_count
             task_count=$(find "$task_queue" -name "task_*" -type f 2>/dev/null | wc -l)
