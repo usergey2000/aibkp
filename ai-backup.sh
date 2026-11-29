@@ -977,7 +977,7 @@ analyse_logs() {
     # Split log files into $workers chunks (at most) for parallel scanning
     local chunk_count=$workers
     local tmpdir
-    tmpdir=$(mktemp -d "${LOG_DIR:-/tmp}/analyse_XXXXXX" 2>/dev/null || mktemp -d)
+    tmpdir=$(mktemp -d "${TMPDIR}/analyse_XXXXXX" 2>/dev/null || mktemp -d)
     # Initialise per-chunk count files
     for (( chunk_idx = 0; chunk_idx < chunk_count; chunk_idx++ )); do
         : > "$tmpdir/chunk_${chunk_idx}.cnt"
@@ -1213,15 +1213,13 @@ main() {
     acquire_lock
 
     # Create log directory (keep previous global logs from other jobs)
-    if [ ! -d "$LOG_DIR" ]; then
-        /bin/mkdir -p "$LOG_DIR"
-    fi
-    mkdir -p "${LOG_DIR}/tmp"
-    export TMPDIR="${LOG_DIR}/tmp"
-    mkdir -p "${LOG_DIR}/tlogs"
+    mkdir -p "${LOG_DIR}"
+    # Unique TMPDIR per run — prevents collisions between concurrent runs
+    export TMPDIR=$(mktemp -d "${LOG_DIR}/run_XXXXXX" 2>/dev/null || mktemp -d)
+    mkdir -p "$TMPDIR/tlogs"
     #
     # Clean task logs only; do not use rm to avoid /bin/rm: Argument list too long error
-    find "$LOG_DIR/tlogs" -maxdepth 1 -type f -name "*.log" -delete
+    find "$TMPDIR/tlogs" -maxdepth 1 -type f -name "*.log" -delete
 
     touch "$GLOBAL_LOG"
 
@@ -1277,7 +1275,7 @@ main() {
         fi
 
         # Clean old task logs so analyse_logs only sees this pass's results
-        find "$LOG_DIR/tlogs" -maxdepth 1 -type f -name "*.log" -delete 2>/dev/null || true
+        find "$TMPDIR/tlogs" -maxdepth 1 -type f -name "*.log" -delete 2>/dev/null || true
 
         # Process each backup job (per-job errors accumulate into had_pool_errors)
         for job in "${BACKUP_JOBS[@]}"; do
@@ -1315,7 +1313,7 @@ main() {
             log_info "Built task queue with $task_count tasks"
 
             # Run worker pool and track errors
-            if ! run_worker_pool "$task_queue" "$jobs" "$LOG_DIR/tlogs" "$depth" "$rsync_opts"; then
+            if ! run_worker_pool "$task_queue" "$jobs" "$TMPDIR/tlogs" "$depth" "$rsync_opts"; then
                 had_pool_errors=1
             fi
 
@@ -1326,7 +1324,7 @@ main() {
 
         # Analyse logs for errors
         local error_count
-        analyse_logs "$LOG_DIR/tlogs" && error_count=0 || error_count=$?
+        analyse_logs "$TMPDIR/tlogs" && error_count=0 || error_count=$?
         if [[ $error_count -eq 0 ]]; then
             log_info "All tasks completed without errors."
             break
@@ -1347,16 +1345,16 @@ main() {
     rm -rf /tmp/*.tasks 2>/dev/null || true
     rm -rf /tmp/tmp.*.tasks 2>/dev/null || true
 
-    # Clean up any leftover .processing files and tmp logs in log directory from failed runs
-    rm -f "$LOG_DIR/tlogs"/*.processing 2>/dev/null || true
-    rm -f "$LOG_DIR/tlogs"/task_*.log.processing 2>/dev/null || true
-    rm -f "$LOG_DIR/tlogs"/*.tmp.log 2>/dev/null || true
+    # Clean up any leftover .processing files and tmp logs from this run's tlogs
+    rm -f "$TMPDIR/tlogs"/*.processing 2>/dev/null || true
+    rm -f "$TMPDIR/tlogs"/task_*.log.processing 2>/dev/null || true
+    rm -f "$TMPDIR/tlogs"/*.tmp.log 2>/dev/null || true
 
     # Analyse FINAL logs for errors (ignore errors to allow script to complete)
     local final_error_count=0
     if [[ $had_pool_errors -eq 1 ]]; then
         log_info "Performing final error analysis..."
-        analyse_logs "$LOG_DIR/tlogs" || final_error_count=$?
+        analyse_logs "$TMPDIR/tlogs" || final_error_count=$?
     fi
 
     # Log job end time
