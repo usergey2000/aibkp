@@ -976,9 +976,10 @@ main() {
     fi
     mkdir -p "${LOG_DIR}/tmp"
     export TMPDIR="${LOG_DIR}/tmp"
+    mkdir -p "${LOG_DIR}/tlogs"
     #
     # Clean task logs only; do not use rm to avoid /bin/rm: Argument list too long error
-    find "$LOG_DIR" -maxdepth 1 -type f -name "*.log" -delete
+    find "$LOG_DIR/tlogs" -maxdepth 1 -type f -name "*.log" -delete
 
     touch "$GLOBAL_LOG"
 
@@ -1031,7 +1032,7 @@ main() {
         fi
 
         # Clean old task logs so analyse_logs only sees this pass's results
-        find "$LOG_DIR" -maxdepth 1 -type f -name "*.log" -delete 2>/dev/null || true
+        find "$LOG_DIR/tlogs" -maxdepth 1 -type f -name "*.log" -delete 2>/dev/null || true
 
         # Process each backup job (per-job errors accumulate into had_pool_errors)
         for job in "${BACKUP_JOBS[@]}"; do
@@ -1069,7 +1070,7 @@ main() {
             log_info "Built task queue with $task_count tasks"
 
             # Run worker pool and track errors
-            if ! run_worker_pool "$task_queue" "$jobs" "$LOG_DIR" "$depth" "$rsync_opts"; then
+            if ! run_worker_pool "$task_queue" "$jobs" "$LOG_DIR/tlogs" "$depth" "$rsync_opts"; then
                 had_pool_errors=1
             fi
 
@@ -1080,7 +1081,7 @@ main() {
 
         # Analyse logs for errors
         local error_count
-        analyse_logs "$LOG_DIR" && error_count=0 || error_count=$?
+        analyse_logs "$LOG_DIR/tlogs" && error_count=0 || error_count=$?
         if [[ $error_count -eq 0 ]]; then
             log_info "All tasks completed without errors."
             break
@@ -1102,15 +1103,15 @@ main() {
     rm -rf /tmp/tmp.*.tasks 2>/dev/null || true
 
     # Clean up any leftover .processing files and tmp logs in log directory from failed runs
-    rm -f "$LOG_DIR"/*.processing 2>/dev/null || true
-    rm -f "$LOG_DIR"/task_*.log.processing 2>/dev/null || true
-    rm -f "$LOG_DIR"/*.tmp.log 2>/dev/null || true
+    rm -f "$LOG_DIR/tlogs"/*.processing 2>/dev/null || true
+    rm -f "$LOG_DIR/tlogs"/task_*.log.processing 2>/dev/null || true
+    rm -f "$LOG_DIR/tlogs"/*.tmp.log 2>/dev/null || true
 
     # Analyse FINAL logs for errors (ignore errors to allow script to complete)
     local final_error_count=0
     if [[ $had_pool_errors -eq 1 ]]; then
         log_info "Performing final error analysis..."
-        analyse_logs "$LOG_DIR" || final_error_count=$?
+        analyse_logs "$LOG_DIR/tlogs" || final_error_count=$?
     fi
 
     # Log job end time
