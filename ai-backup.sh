@@ -34,8 +34,8 @@ fi
 # rsync flags
 RSYNC_OPTS="-lptgoDzhHAs --delete-after -v --numeric-ids"
 
-# Maximum task size in GB before chunking (0 = disable chunking; override via env var)
-TASK_SIZEGB="${TASK_SIZEGB:-100}"
+# Maximum task size in GB before chunking (0 = disabled; override via env var or --task-sizegb)
+TASK_SIZEGB="${TASK_SIZEGB:-0}"
 
 SCRIPT_NAME=$(basename "$0" .sh)
 
@@ -870,7 +870,7 @@ Options:
     --dry-run         Show what would be done without making changes
     --jobs N          Number of parallel workers (default: $MAX_JOBS)
     --depth N         Maximum directory depth to process (default: calculated from source)
-    --task-sizegb N   Split large tasks into chunks of at most N GB
+    --task-sizegb N   Split large tasks into chunks of at most N GB (default: no splitting)
     --help            Show this help message
 
 Configuration (environment variables):
@@ -928,10 +928,7 @@ main() {
     local jobs="$MAX_JOBS"
     local depth=""
     local depth_specified="false"
-    local task_size_gb="${TASK_SIZEGB:-100}"
-    if [[ "$task_size_gb" -le 0 ]]; then
-        task_size_gb=0
-    fi
+    local task_size_gb="$TASK_SIZEGB"
     local cmd_args="$*"
 
     # Parse arguments
