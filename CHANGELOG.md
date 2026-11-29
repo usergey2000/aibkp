@@ -5,11 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v02-00-05] - 2026-11-29
 
 ### Changed
-- **2026-11-29** - Task splitting (`--task-sizegb`) is now disabled by default (was 100 GB)
+- **Task splitting (`--task-sizegb`) is now disabled by default** (was 100 GB)
   - Tasks are no longer auto-chunked unless `--task-sizegb N` is explicitly passed or `TASK_SIZEGB` env var is set to a positive value
+
+## [Unreleased]
 
 ### Changed
 - **2026-11-28** - Copy the global log (sum file) to `lastlog.sum` in LOG_DIR before compressing
