@@ -996,6 +996,9 @@ analyse_logs() {
             if [[ "${file_errors:-0}" -gt 0 ]]; then
                 grep -iE "rsync error:|error:" "$f" 2>/dev/null >> "$chunk_errors_file" || true
                 local_count=$((local_count + file_errors))
+            else
+                # Write clean file list (one path per line) for post-scan deletion
+                echo "$f" >> "$tmpdir/clean_chunk_${start}_to_${end}"
             fi
         done
 
@@ -1051,14 +1054,12 @@ analyse_logs() {
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Error Summary: No errors found" >> "$GLOBAL_LOG"
     fi
 
-    # Clean up clean logs (zero errors)
-    if [[ $any_error -eq 1 ]]; then
-        for f in "${log_files[@]}"; do
-            local c
-            c=$(grep -ciE "rsync error:|error:" "$f" 2>/dev/null || true)
-            [[ "${c:-0}" -eq 0 ]] && rm -f "$f"
-        done
-    fi
+    # Remove zero-error logs (they served their purpose); keep error logs for debugging
+    # Workers already classified each file — use their lists directly, no second grep pass
+    for clean_list in "$tmpdir"/clean_chunk_*; do
+        [[ -f "$clean_list" ]] && xargs -a "$clean_list" rm -f < /dev/null 2>/dev/null || true
+        rm -f "$clean_list"
+    done
 
     # Clean up temp dir
     rm -rf "$tmpdir"
