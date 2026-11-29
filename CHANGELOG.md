@@ -30,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **TMPDIR naming** — use `${LOG_DIR}/tmp-$(date +%s)` instead of `mktemp` random suffix for predictable names (lock prevents concurrent run collisions)
 
+## [v02-00-12] - 2026-11-29
+
+### Fixed
+- **`analyse_logs()` clean log deletion gated by `$any_error`** — zero-error logs were never removed on successful runs; now cleanup runs unconditionally, keeping only error logs for debugging
+- **Redundant grep pass to identify clean logs** — workers now write clean filenames to per-chunk temp lists during the scan phase; post-scan deletes use those lists via `xargs -a`, eliminating a second full scan
+
 ## [v02-00-08] - 2026-11-29
 
 ### Updated documentation
