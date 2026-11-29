@@ -402,8 +402,8 @@ build_task_queue() {
                 ((chunk_idx++)) || true
                 local split_task="${task_dir}/task_$(printf '%06d' $task_id)"
                 task_id=$((task_id + 1))
-                # Write: level|src|dest|rsync_opts_with_filter|task_size_gb
-                echo "${t_level}|${t_src}|${t_dest}|${rsync_opts} ${filter_line}|-1" > "$split_task"
+                # Write: level|src|dest|rsync_opts_with_filter|GB (marked as split by GB)
+                echo "${t_level}|${t_src}|${t_dest}|${rsync_opts} ${filter_line}|GB" > "$split_task"
             done <<< "$chunk_lines"
         done < <(find "$task_dir" -name "task_*" -type f 2>/dev/null | sort)
     fi
@@ -446,8 +446,8 @@ build_task_queue() {
                 ((chunk_idx++)) || true
                 local split_task="${task_dir}/task_$(printf '%06d' $task_id)"
                 task_id=$((task_id + 1))
-                # Write: level|src|dest|rsync_opts_with_filter|-1
-                echo "${t_level}|${t_src}|${t_dest}|${rsync_opts} ${filter_line}|-1" > "$split_task"
+                # Write: level|src|dest|rsync_opts_with_filter|NF (marked as split by NF)
+                echo "${t_level}|${t_src}|${t_dest}|${rsync_opts} ${filter_line}|NF" > "$split_task"
             done <<< "$chunk_lines"
         done < <(find "$task_dir" -name "task_*" -type f 2>/dev/null | sort)
     fi
@@ -725,9 +725,15 @@ process_task() {
         rsync_opts="$rsync_opts -r"
     fi
 
-    # Log chunk info when this is a split subtask
-    if [[ "$task_size_gb" == "-1" ]]; then
-        log_info "Task $worker_id: CHUNKED subtask (content pre-split by TASK_SIZEGB)"
+    # Log chunk info when this is a split subtask (GB or NF marker)
+    if [[ "$task_size_gb" == "GB" || "$task_size_gb" == "NF" ]]; then
+        local splitting_type="UNKNOWN"
+        if [[ "$task_size_gb" == "GB" ]]; then
+            splitting_type="TASK_SIZEGB"
+        else
+            splitting_type="TASK_SIZENF"
+        fi
+        log_info "Task $worker_id: CHUNKED subtask (content pre-split by $splitting_type)"
     fi
 
     # Build rsync options as string
