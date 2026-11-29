@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v02-00-07] - 2026-11-29
+
+### Added
+- **TASK_SIZENF splitting** — new env var `TASK_SIZENF` and CLI flag `--task-sizenf N` to split tasks by maximum file count per chunk (complements existing `TASK_SIZEGB` which splits by size)
+  - `chunk_by_files()` function mirrors `chunk_subtree()` pattern: counts files per immediate child subtree, first-fit-decreasing grouping with rsync include/exclude filters
+  - Both can run independently or together (GB pass runs first, NF on remaining)
+  - Distinct `GB`/`NF` markers distinguish which mechanism split a task in worker logs
+
 ## [v02-00-05] - 2026-11-29
 
 ### Changed
