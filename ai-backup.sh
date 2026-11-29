@@ -976,6 +976,8 @@ main() {
     if [ ! -d "$LOG_DIR" ]; then
         /bin/mkdir -p "$LOG_DIR"
     fi
+    mkdir -p "${LOG_DIR}/tmp"
+    export TMPDIR="${LOG_DIR}/tmp"
     #
     # Clean task logs only; do not use rm to avoid /bin/rm: Argument list too long error
     find "$LOG_DIR" -maxdepth 1 -type f -name "*.log" -delete
