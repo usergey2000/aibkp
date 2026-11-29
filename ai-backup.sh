@@ -1117,8 +1117,9 @@ main() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] --------------------------" >> "$GLOBAL_LOG"
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Job ended at $(date)" >> "$GLOBAL_LOG"
 
-    # Gzip the global log to save space in LOG_DIR before exit
+    # Copy the global log (sum file) to lastlog.sum in LOG_DIR, then gzip it
     if [[ -f "$GLOBAL_LOG" ]]; then
+        cp "$GLOBAL_LOG" "${LOG_DIR}/lastlog.sum" 2>/dev/null || true
         gzip "$GLOBAL_LOG" 2>/dev/null || true
     fi
 
