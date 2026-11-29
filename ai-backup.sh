@@ -312,7 +312,6 @@ build_task_queue() {
     local rsync_opts="$5"
     local task_size_gb="${6:-0}"  # optional: max GB per chunk (0 = no splitting)
     local task_size_nf="${7:-0}"  # optional: max files per chunk (0 = no splitting)
-    local mtime_cutoff="${8:-}"   # optional: epoch cutoff — skip directories older than this
 
     # Create a task directory with unique task files
     rm -rf "$task_dir"
@@ -349,15 +348,6 @@ build_task_queue() {
 
         # Only include directories up to and including the specified depth
         if [[ $rel_depth -le $depth ]]; then
-            # Mtime filter: skip directories older than cutoff (only for subdirs, depth > 0)
-            if [[ -n "$mtime_cutoff" ]] && [[ $rel_depth -gt 0 ]]; then
-                local dir_mtime
-                dir_mtime=$(stat -c%Y "$dir" 2>/dev/null || echo 0)
-                if [[ $dir_mtime -lt $mtime_cutoff ]]; then
-                    continue
-                fi
-            fi
-
             # Ensure dest_path has proper path separator
             local dest_path
             if [[ "$rel_path" == "" ]]; then
@@ -829,6 +819,15 @@ run_worker_pool() {
     local log_dir="$3"
     local max_depth="$4"
     local rsync_opts="$5"
+    local mtime_days="${6:-0}"
+
+    # Compute mtime cutoff epoch if requested (only subdirs at depth > 0 are filtered)
+    local mtime_cutoff=""
+    if [[ "$mtime_days" -gt 0 ]]; then
+        local now_s
+        now_s=$(date +%s)
+        mtime_cutoff=$((now_s - mtime_days * 86400))
+    fi
 
     # Track failed tasks for the caller
     local -a failed_tasks=()
@@ -909,6 +908,19 @@ run_worker_pool() {
             # Task was already claimed by another process, wait briefly
             sleep 0.05
             continue
+        fi
+
+        # Mtime filter: skip dirs older than cutoff (depth > 0 only)
+        if [[ -n "$mtime_cutoff" ]]; then
+            local task_src_dir
+            IFS='|' read -r _level src_dir _ <<< "$(cat "${task_file%.processing}")"
+            local dir_mtime
+            dir_mtime=$(stat -c%Y "$src_dir" 2>/dev/null || echo 0)
+            if [[ $dir_mtime -lt $mtime_cutoff ]]; then
+                log_info "Skipping $(basename "$src_dir"): mtime $(date -d @$dir_mtime '+%Y-%m-%d %H:%M:%S') older than cutoff (mtime_days=$mtime_days)"
+                rm -f "${task_file%.processing}" "${task_file%.processing}.log" 2>/dev/null || true
+                continue
+            fi
         fi
 
         # Start task in background
@@ -1255,12 +1267,8 @@ main() {
     if [[ $task_size_nf -gt 0 ]]; then
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] TASK_SIZENF=$task_size_nf (tasks will be split by file count)" >> "$GLOBAL_LOG"
     fi
-    local mtime_cutoff=""
     if [[ $mtime_days -gt 0 ]]; then
-        local now_s
-        now_s=$(date +%s)
-        mtime_cutoff=$((now_s - mtime_days * 86400))
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] MTIME=$mtime_days (skip directories older than $mtime_days days, cutoff epoch=$mtime_cutoff)" >> "$GLOBAL_LOG"
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] MTIME=$mtime_days (skip directories older than $mtime_days days)" >> "$GLOBAL_LOG"
     fi
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Command: $0 $cmd_args" >> "$GLOBAL_LOG"
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] --------------------------" >> "$GLOBAL_LOG"
@@ -1335,14 +1343,14 @@ main() {
             # Build task queue (pass task_size_gb and task_size_nf for splitting)
             local task_queue
             task_queue=$(mktemp -d)
-            build_task_queue "$src" "$dest" "$depth" "$task_queue" "$rsync_opts" "$task_size_gb" "$task_size_nf" "$mtime_cutoff"
+            build_task_queue "$src" "$dest" "$depth" "$task_queue" "$rsync_opts" "$task_size_gb" "$task_size_nf"
 
             local task_count
             task_count=$(find "$task_queue" -name "task_*" -type f 2>/dev/null | wc -l)
             log_info "Built task queue with $task_count tasks"
 
             # Run worker pool and track errors
-            if ! run_worker_pool "$task_queue" "$jobs" "$TMPDIR/tlogs" "$depth" "$rsync_opts"; then
+            if ! run_worker_pool "$task_queue" "$jobs" "$TMPDIR/tlogs" "$depth" "$rsync_opts" "$mtime_days"; then
                 had_pool_errors=1
             fi
 
