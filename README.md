@@ -7,7 +7,7 @@ A parallel rsync backup system that backs up directory trees using parallel work
 - **Three-phase execution**: Expand (build task queue) → Pool (parallel workers) → Analyse (scan for errors)
 - **Parallel workers**: Controlled concurrency via `--jobs` option (maximum concurrent rsync operations)
 - **Automatic depth detection**: Calculates max depth of source directories with README files
-- **Task size splitting**: Splits tasks exceeding a threshold into sub-chunks via `--task-sizegb N`
+- **Task size splitting**: Splits tasks exceeding thresholds via `--task-sizegb N` (by size) or `--task-sizenf N` (by file count)
 - **Log filenames**: Each task produces `{task_filename}_{TSgb}.log` (e.g., `task_0042_5gb.log`)
 - **Filter support**: Different exclude patterns for weekdays vs Saturday
 - **Lock mechanism**: Prevents concurrent runs
@@ -33,7 +33,8 @@ Run with: `./create_test_data.sh`
 | `ADMIN_EMAIL` | Admin notification email (default: `admin@example.com`) |
 | `RSYNC_OPTS` | rsync flags (default: `-lptgoDzhHAs --delete-after -v --numeric-ids`) — includes `-h` for human-readable output, `-X` for extended attributes |
 | `LOG_DIR` | Per-task logs directory (default: `./bkplog`) |
-| `TASK_SIZEGB` | Chunk size threshold in GB (default: `100`; set to `0` or unset to disable chunking) |
+| `TASK_SIZEGB` | Chunk size threshold in GB (default: `0`; set to a positive value to enable chunking) |
+| `TASK_SIZENF` | Maximum files per chunk (default: `0`; set to a positive value to enable file-count chunking) |
 
 ## Usage
 
@@ -46,6 +47,12 @@ Run with: `./create_test_data.sh`
 
 # Split tasks larger than 1 GB into chunks
 ./ai-backup.sh --task-sizegb 1
+
+# Split tasks with more than 100 files into file-count chunks
+./ai-backup.sh --task-sizenf 100
+
+# Combine both (GB splitting runs first, then NF)
+./ai-backup.sh --task-sizegb 50 --task-sizenf 200
 
 # Dry run (no changes made)
 ./ai-backup.sh --dry-run --jobs 20 --depth 5
@@ -62,6 +69,7 @@ Run with: `./create_test_data.sh`
 | `--jobs N` | Number of parallel workers (default: 80% of available cores) |
 | `--depth N` | Maximum directory depth to process (auto-detected if omitted) |
 | `--task-sizegb N` | Split any task exceeding N GB into chunks of ≤ N GB each |
+| `--task-sizenf N` | Split any task with more than N files into chunks of ≤ N files each (complements --task-sizegb) |
 
 ## Log filenames
 
