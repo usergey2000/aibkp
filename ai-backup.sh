@@ -823,12 +823,21 @@ analyse_logs() {
     if [[ $error_count -gt 0 ]]; then
         log_error "Found $error_count error(s) in backup logs"
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [ERROR] Error Summary: $error_count error(s) found in backup logs" >> "$GLOBAL_LOG"
-        return 1
+    else
+        log_info "No errors found in backup logs"
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Error Summary: No errors found" >> "$GLOBAL_LOG"
     fi
 
-    log_info "No errors found in backup logs"
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Error Summary: No errors found" >> "$GLOBAL_LOG"
-    return 0
+    # Remove clean logs; keep error logs for debugging
+    local safe_log_dir="$1"
+    for log_file in "${safe_log_dir}"/*_*.log; do
+        [[ -f "$log_file" ]] || continue
+        if [[ $(grep -ciE "rsync error:|error:" "$log_file" 2>/dev/null || true) -eq 0 ]]; then
+            rm -f "$log_file"
+        fi
+    done
+
+    return $error_count
 }
 
 # ====== Signal Handling =====
