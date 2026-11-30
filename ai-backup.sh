@@ -1334,9 +1334,9 @@ main() {
         fi
     fi
 
+    local had_pool_errors=0 retry_iteration=0 error_count=0
+
     log_info "Starting backup with $jobs workers, depth=$depth"
-    # Retry loop: repeat transfers for any tasks that encountered errors (single pass)
-    local had_pool_errors=0 retry_iteration=0
     while true; do
         ((retry_iteration++)) || true
 
