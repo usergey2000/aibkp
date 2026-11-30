@@ -30,6 +30,22 @@ if [[ ${#BACKUP_JOBS[@]} -eq 0 ]]; then
     #BACKUP_JOBS=("./test_data|localhost:$PWD/test_remote_backup/test_data")
     BACKUP_JOBS=("./test_data|$PWD/test_remote_backup/test_data")
     #BACKUP_JOBS=("/lstr/sahara/archive/metis_home/serguei4|/scratch/aibkp/serguei4")
+    #BACKUP_JOBS=("/lstr/sahara|/raid60/metis_lstr_yesterday")
+    #BACKUP_JOBS=("/lstr/sahara|/raid60/metis_lstr_yesterday")
+    #BACKUP_JOBS=("/lstr/sahara|/raid60/metis_lstr_yesterday")
+    #BACKUP_JOBS=("/lstr/sahara|/raid60/metis_lstr_yesterday")
+    #BACKUP_JOBS=("/lstr/sahara|/raid60/metis_lstr_yesterday")
+    #BACKUP_JOBS=("/lstr/sahara|/raid60/metis_lstr_yesterday")
+    #BACKUP_JOBS=("/lstr/sahara|/raid60/metis_lstr_yesterday")
+    #BACKUP_JOBS=("/lstr/sahara|/raid60/metis_lstr_yesterday")
+    #BACKUP_JOBS=("/lstr/sahara|/raid60/metis_lstr_yesterday")
+    #BACKUP_JOBS=("/lstr/sahara|/raid60/metis_lstr_yesterday")
+    #BACKUP_JOBS=("/lstr/sahara|/raid60/metis_lstr_yesterday")
+    #BACKUP_JOBS=("/lstr/sahara|/raid60/metis_lstr_yesterday")
+    #BACKUP_JOBS=("/lstr/sahara|/raid60/metis_lstr_yesterday")
+    #BACKUP_JOBS=("/lstr/sahara|/raid60/metis_lstr_yesterday")
+    #BACKUP_JOBS=("/lstr/sahara|/raid60/metis_lstr_yesterday")
+    #BACKUP_JOBS=("/lstr/sahara|/raid60/metis_lstr_yesterday")
 fi
 
 # rsync flags
