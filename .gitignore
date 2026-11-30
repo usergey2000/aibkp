@@ -7,6 +7,10 @@ bkplog/
 test_data/
 test_remote_backup/
 
+# Test scratch dirs
+Data/
+spaces/
+
 # Temporary files
 *.tmp
 *.bak
