@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`process_task()` plumbing (item 6)** — `task=$(<"$task_file")` builtin (was `cat`); single-quote escaping inlined (`escape_single_quotes()` removed); one `awk` pass extracts the last `total size is N[KMGTP]` (was `grep|tail|grep`); one `awk` pass computes bytes + rounded GB with a 0/0 fallback (was up to 2 awk forks + a `case`). New-vs-old chains verified identical on 11 log shapes
 - **Note:** `eval "rsync_args=(…)"` is deliberately retained — split subtasks carry single-quoted patterns (`--include='name with spaces'`) that must become single argv words; `read -ra` would keep the quotes literal and silently break the include filters. `eval` is a builtin (0 forks) and, with names now quote-escaped at split time, its input is well-formed
 
+### Cleanup
+- **Duplicate commented-out job lines** — the default `BACKUP_JOBS` block contained 16 identical copies of `#BACKUP_JOBS=("/lstr/sahara|/raid60/metis_lstr_yesterday")`; collapsed to a single line (no functional change — they were comments)
+
 ### Documentation
 - **README.md: `--mtime N` filter** — new section describing the directory-mtime semantics (directory mtime, not file mtimes; level-0 roots and max-depth targets always processed; skip-log format) with usage, dry-run, and `touch -d` testing examples; also added to the features list and the command-line options table
 - **README.md: remote destinations** — features bullet for SSH remote destinations (`host:/path`, `user@host:/path`) and `BACKUP_JOBS` examples in the Examples section (remote-only, explicit-user, and mixed local/remote)
