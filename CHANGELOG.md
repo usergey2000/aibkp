@@ -5,87 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [v02-00-16] - 2026-11-29
+## [v02-01-00] - 2026-11-29
 
 ### Added
-- **`--mtime N` parameter** — skip directories with mtime older than N days (default 0 = disabled) for backup tasks
-  - Cutoff epoch computed in `run_worker_pool()` after task claiming, not at queue-build time (avoids stale data)
-  - Only intermediate levels (depth 1..max_depth-1) are filtered; root folder (depth 0) and max_depth targets always processed
-  - Guard against stale task files removed by other workers' cleanup phase
-  - Safe `stat -c%Y` fallback: nonexistent paths default to epoch 0 (oldest, always skipped)
+- **`--mtime N` parameter** — skip directories with mtime older than N days (default 0 = disabled) for backup tasks; applied in `run_worker_pool()` after task claiming, only on intermediate levels (depth 1..max_depth-1); root folder (depth 0) and max_depth targets always processed
+  - Cutoff epoch computed as `now - days * 86400`
+  - Guards: stale task file detection, empty src_dir from read failures, safe `stat -c%Y` fallback on nonexistent paths
   - Defensive logging: basename fallback to full path for log messages on edge cases
-
-## [v02-00-15] - 2026-11-29
-
-### Fixed
-- **`analyse_logs()` clean log deletion gated by `$any_error`** — zero-error logs were never removed on successful runs; now cleanup runs unconditionally, keeping only error logs for debugging
-- **Redundant grep pass to identify clean logs** — workers now write clean filenames to per-chunk temp lists during the scan phase; post-scan deletes use those lists via `xargs -a`, eliminating a second full scan
-
-## [v02-00-14] - 2026-11-29
-
-### Changed
-- **Unique per-run TMPDIR** — replace static `${LOG_DIR}/tmp` with `mktemp -d "${LOG_DIR}/run_XXXXXX"` for isolation between concurrent runs
-- **tlogs moved under TMPDIR** — all 8 references updated from `$LOG_DIR/tlogs` to `$TMPDIR/tlogs`
-- **`analyse_logs()` temp dir** also uses `$TMPDIR` instead of `${LOG_DIR:-/tmp}`
-
-### Changed
-- **TMPDIR naming** — use `${LOG_DIR}/tmp-$(date +%s)` instead of `mktemp` random suffix for predictable names (lock prevents concurrent run collisions)
-
-## [v02-00-13] - 2026-11-29
-
-### Added
-- **`--mtime N` parameter** — skip directories with mtime older than N days (default 0 = disabled); only intermediate subdirs filtered, root task at depth 0 always included; cutoff computed as `now - days * 86400`, logged in GLOBAL_LOG
-
-## [v02-00-12] - 2026-11-29
-
-### Fixed
-- **`analyse_logs()` clean log deletion gated by `$any_error`** — zero-error logs were never removed on successful runs; now cleanup runs unconditionally, keeping only error logs for debugging
-- **Redundant grep pass to identify clean logs** — workers now write clean filenames to per-chunk temp lists during the scan phase; post-scan deletes use those lists via `xargs -a`, eliminating a second full scan
-
-## [v02-00-11] - 2026-11-29
-
-### Changed
-- **Unique per-run TMPDIR** — replace static `${LOG_DIR}/tmp` with `mktemp -d "${LOG_DIR}/run_XXXXXX"` for isolation between concurrent runs
-- **tlogs moved under TMPDIR** — all 8 references updated from `$LOG_DIR/tlogs` to `$TMPDIR/tlogs`
-- **`analyse_logs()` temp dir** also uses `$TMPDIR` instead of `${LOG_DIR:-/tmp}`
-
-### Changed
-- **TMPDIR naming** — use `${LOG_DIR}/tmp-$(date +%s)` instead of `mktemp` random suffix for predictable names (lock prevents concurrent run collisions)
-
-## [v02-00-10] - 2026-11-29
-
-### Changed
-- **`analyse_logs()` performance** — parallelize log scanning using 80% of available cores (matching the worker pool strategy)
-  - Log files split into N contiguous chunks (N = 80% of nproc), each scanned by a background `grep -c` / `grep -i` worker
-  - Error lines collected in per-chunk temp files, merged after all workers complete via `wait`
-  - Output: one consolidated error block appended to `$GLOBAL_LOG` (preserving ordering within each chunk) instead of per-file `log_error` calls
-
-## [v02-00-09] - 2026-11-29
-
-### Changed
-- **WEEKDAY_FILTER**: Added `aard` alongside existing `climlab_scratch` — weekdays now exclude both directories
-- **SATURDAY_FILTER**: Replaced magic number `314159027` with explicit `aard` pattern for clarity
-- **Unreleased section**: Added commented-out `BACKUP_JOBS` fallback entry pointing to lustre archive path
-
-## [v02-00-08] - 2026-11-29
-
-### Updated documentation
-- **CLAUDE.md**: Added `TASK_SIZENF` to Expand phase, CLI table, Configuration section, and new Task splitting (--task-sizenf) + combined sections
-- **README.md**: Added `--task-sizenf` to Features, Configuration table, Usage examples (including combined GB+NF), and CLI options; corrected `TASK_SIZEGB` default from `100` to `0`
-
-## [v02-00-07] - 2026-11-29
-
-### Added
-- **TASK_SIZENF splitting** — new env var `TASK_SIZENF` and CLI flag `--task-sizenf N` to split tasks by maximum file count per chunk (complements existing `TASK_SIZEGB` which splits by size)
+- **TASK_SIZENF splitting** — new env var `TASK_SIZENF` and CLI flag `--task-sizenf N` to split tasks by maximum file count per chunk (complements existing `TASK_SIZEGB`)
   - `chunk_by_files()` function mirrors `chunk_subtree()` pattern: counts files per immediate child subtree, first-fit-decreasing grouping with rsync include/exclude filters
   - Both can run independently or together (GB pass runs first, NF on remaining)
   - Distinct `GB`/`NF` markers distinguish which mechanism split a task in worker logs
 
-## [v02-00-05] - 2026-11-29
-
 ### Changed
-- **Task splitting (`--task-sizegb`) is now disabled by default** (was 100 GB)
-  - Tasks are no longer auto-chunked unless `--task-sizegb N` is explicitly passed or `TASK_SIZEGB` env var is set to a positive value
+- **`analyse_logs()` parallelization** — log scanning now uses 80% of available cores (matching the worker pool strategy); chunks merged after all workers complete via `wait`; output is one consolidated error block instead of per-file `log_error` calls
+- **`analyse_logs()` cleanup** — zero-error logs now always deleted (removed `$any_error` gate that prevented removal on successful runs); no wasted second grep pass — clean filenames collected during scan phase and used directly for deletion
+- **Unique per-run TMPDIR** — replace static `${LOG_DIR}/tmp` with timestamped `mktemp -d "${LOG_DIR}/run_XXXXXX"`; all tlogs (8 references) moved to `$TMPDIR/tlogs`; `analyse_logs()` temp dir also uses `$TMPDIR`
+- **TMPDIR naming** — use `${LOG_DIR}/tmp-$(date +%s)` for predictable names (lock prevents concurrent run collisions)
+- **WEEKDAY_FILTER** — added `aard` alongside existing `climlab_scratch`; weekdays now exclude both directories
+- **SATURDAY_FILTER** — replaced magic number `314159027` with explicit `aard` pattern for clarity
+
+### Updated documentation
+- **CLAUDE.md**: Added `TASK_SIZENF` to Expand phase, CLI table, Configuration section, and new Task splitting (--task-sizenf) + combined sections
+- **README.md**: Added `--task-sizenf` to Features, Configuration table, Usage examples (including combined GB+NF), and CLI options; corrected `TASK_SIZEGB` default from `100` to `0`; added `WEEKDAY_FILTER` / `SATURDAY_FILTER` defaults
+
 
 ## [Unreleased]
 
