@@ -22,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Documentation
 - **README.md: `--mtime N` filter** — new section describing the directory-mtime semantics (directory mtime, not file mtimes; level-0 roots and max-depth targets always processed; skip-log format) with usage, dry-run, and `touch -d` testing examples; also added to the features list and the command-line options table
+- **README.md: remote destinations** — features bullet for SSH remote destinations (`host:/path`, `user@host:/path`) and `BACKUP_JOBS` examples in the Examples section (remote-only, explicit-user, and mixed local/remote)
 
 ### Notes
 - `--delete-after` + chunk filters verified safe: files excluded by the chunk's filter rules are **not** deletion candidates, so sibling chunks' files survive (stale-file case checked too)

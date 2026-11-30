@@ -9,6 +9,7 @@ A parallel rsync backup system that backs up directory trees using parallel work
 - **Automatic depth detection**: Calculates max depth of source directories with README files
 - **Task size splitting**: Splits tasks exceeding thresholds via `--task-sizegb N` (by size) or `--task-sizenf N` (by file count)
 - **Mtime filtering**: `--mtime N` skips directories whose mtime is older than N days (incremental filtering by directory age)
+- **Remote destinations**: Back up to local paths or SSH remote hosts (`host:/path`, optionally `user@host:/path`); the remote directory is created via SSH as needed, and xattr support is probed per destination
 - **Log filenames**: Each task produces `{task_filename}_{TSgb}.log` (e.g., `task_0042_5gb.log`)
 - **Filter support**: Different exclude patterns for weekdays vs Saturday
 - **Lock mechanism**: Prevents concurrent runs
@@ -138,6 +139,19 @@ touch /data/projectX                    # dir mtime = now -> projectX is backed 
 ```bash
 # Backup multiple source directories (note: use inline assignment, not export)
 BACKUP_JOBS=("/data|/backup/data" "/projects|/backup/projects") ./ai-backup.sh --jobs 20 --depth 5
+```
+
+```bash
+# Remote destination: the destination is "host:/path" (SSH). The remote
+# directory is created automatically if missing. Requires key-based SSH
+# (non-interactive) access to the host.
+BACKUP_JOBS=("/data|backup.example.com:/backups/data") ./ai-backup.sh --jobs 10
+
+# An explicit SSH user is allowed: "user@host:/path"
+BACKUP_JOBS=("/data|backupuser@backup.example.com:/backups/data") ./ai-backup.sh
+
+# Mix local and remote destinations in one run
+BACKUP_JOBS=("/data|/backup/data" "/projects|backup.example.com:/backups/projects") ./ai-backup.sh --jobs 20 --depth 5
 ```
 
 ## Requirements
