@@ -329,6 +329,11 @@ build_task_queue() {
     local task_size_gb="${6:-0}"  # optional: max GB per chunk (0 = no splitting)
     local task_size_nf="${7:-0}"  # optional: max files per chunk (0 = no splitting)
 
+    # Canonicalize the source to an absolute path ONCE, up front. This lets fd
+    # emit absolute paths below, so the per-directory loop no longer needs
+    # cd/pwd/dirname/basename subshells (previously ~3 fork/exec per directory).
+    src_dir=$(cd "$src_dir" && pwd)
+
     # Create a task directory with unique task files
     rm -rf "$task_dir"
     mkdir -p "$task_dir"
@@ -371,9 +376,10 @@ build_task_queue() {
             else
                 dest_path="$dest_dir/$rel_path"
             fi
-            # Convert source path to absolute path to avoid issues with rsync
+            # Source path is already absolute: fd was started with an absolute
+            # src_dir, so no per-directory cd/pwd/dirname/basename is needed.
             local abs_src_dir
-            abs_src_dir=$(cd "$(dirname "$dir")" && pwd)/$(basename "$dir")
+            abs_src_dir="$dir"
             task_file="${task_dir}/task_$(printf '%06d' $task_id)"
             echo "$rel_depth|$abs_src_dir|$dest_path|$rsync_opts|" > "$task_file"
             ((task_id++)) || true
@@ -708,8 +714,9 @@ process_task() {
 
     local task
     task=$(cat "$task_file")
-    # Don't delete the .processing file here — retry loop requeues from it on failure
-    # It gets cleaned up at final exit (around line ~1460)
+    # Don't delete the .processing file here — the task's content is persisted to
+    # $TMPDIR/taskcontent at claim time for the retry pass; the .processing file
+    # itself is cleaned up at final exit.
 
     local level src dest rsync_opts task_size_gb
     IFS='|' read -r level src dest rsync_opts task_size_gb <<< "$task"
@@ -865,19 +872,33 @@ run_worker_pool() {
         return 0
     fi
 
+    # Pre-load the queue into an array ONCE. The main loop then advances a
+    # pointer instead of re-running `find|head` over the directory for every
+    # task (that was O(N^2); this is O(N)).
+    local -a task_list=()
+    local task_idx=0
+    while IFS= read -r t; do
+        [[ -n "$t" ]] && task_list+=("$t") || true
+    done < <(find "$task_dir" -name "task_*" -type f ! -name "*.processing" 2>/dev/null | sort)
+
     while true; do
-        # Get next available task using find (avoids 'Argument list too long' vs ls)
-        # Only get files that don't have .processing suffix (those are being worked on)
+        # Get the next available task from the pre-loaded queue (an O(1) pointer
+        # advance, instead of a per-task `find|head` directory scan).
         local task_file=""
         if [[ ${#running_pids[@]} -lt $jobs ]]; then
-            task_file=$(find "$task_dir" -name "task_*" -type f ! -name "*.processing" | head -n 1) || true
+            while [[ $task_idx -lt ${#task_list[@]} ]]; do
+                local candidate="${task_list[$task_idx]}"
+                task_idx=$((task_idx + 1))
+                if [[ -f "$candidate" ]]; then
+                    task_file="$candidate"
+                    break
+                fi
+            done
         fi
 
         if [[ -z "$task_file" ]] || [[ ! -f "$task_file" ]]; then
-            # No more tasks to claim, check if we're done
-            local remaining
-            remaining=$(find "$task_dir" -name "task_*" -type f ! -name "*.processing" 2>/dev/null | wc -l)
-            if [[ $remaining -eq 0 ]]; then
+            # No more tasks to claim — done once the pre-loaded queue is exhausted
+            if [[ $task_idx -ge ${#task_list[@]} ]]; then
                 break
             fi
             # Wait for a worker to complete before trying again
@@ -908,41 +929,43 @@ run_worker_pool() {
             continue
         fi
 
-        # Try to claim the task by creating an atomic hard link
-        # ln fails with EEXIST if the file already exists (other worker claimed it first)
-        local task_link="${task_dir}/.claim_$$_${RANDOM}"
-        if ln "$task_file" "$task_link" 2>/dev/null; then
-            # Successfully claimed - rename .claim_X to .processing for visibility
-            rm -f "$task_link"
-            if mv "$task_file" "${task_file}.processing" 2>/dev/null; then
-                task_file="${task_file}.processing"
-            else
-                # Race: another worker claimed it between ln and mv
-                rm -f "$task_link"
-                sleep 0.05
-                continue
-            fi
+        # Claim the task. Claims are driven only by this single (serial) loop —
+        # the workers never claim — so a plain atomic rename is sufficient and
+        # the ln-based EEXIST handshake was redundant overhead.
+        if mv "$task_file" "${task_file}.processing" 2>/dev/null; then
+            task_file="${task_file}.processing"
         else
-            # Task was already claimed by another process, wait briefly
-            sleep 0.05
+            # Already moved / gone (defensive); skip to the next task
             continue
         fi
 
+        # Persist this task's content (fork-free) so the post-run retry can requeue
+        # it by name — the per-job task_queue is deleted before that retry, so its
+        # .processing files can no longer be read back.
+        local tc_name="${task_file##*/}"
+        tc_name="${tc_name%.processing}"
+        local tc_content=""
+        IFS= read -r tc_content < "$task_file" || true
+        printf '%s\n' "$tc_content" > "$TMPDIR/taskcontent/$tc_name" 2>/dev/null || true
+
         # Mtime filter: skip dirs older than cutoff (depth > 0, NOT at max_depth)
         if [[ -n "$mtime_cutoff" ]]; then
-            local task_line="${task_file%.processing}"
-            [[ -f "$task_line" ]] || continue
-            IFS='|' read -r task_level src_dir _ <<< "$(cat "$task_line" 2>/dev/null)"
-            if [[ -n "$src_dir" ]] && [[ $task_level -gt 0 ]] && [[ "$task_level" != "$max_depth" ]]; then
+            # The original task file no longer exists (it was renamed to
+            # .processing on the claim above), so read the content from that.
+            local task_content
+            task_content=$(cat "$task_file" 2>/dev/null)
+            local task_level task_src
+            IFS='|' read -r task_level task_src _ <<< "$task_content"
+            if [[ -n "$task_src" ]] && [[ $task_level -gt 0 ]] && [[ "$task_level" != "$max_depth" ]]; then
                 local dir_mtime
-                dir_mtime=$(stat -c%Y "$src_dir" 2>/dev/null) || dir_mtime=0
+                dir_mtime=$(stat -c%Y "$task_src" 2>/dev/null) || dir_mtime=0
                 if [[ -z "$dir_mtime" ]]; then dir_mtime=0; fi
                 local log_name
-                log_name=$(basename "$src_dir")
-                [[ -z "$log_name" ]] && log_name="$src_dir"
+                log_name=$(basename "$task_src")
+                [[ -z "$log_name" ]] && log_name="$task_src"
                 if [[ $dir_mtime -lt $mtime_cutoff ]]; then
                     log_info "Skipping '$log_name': mtime $(date -d @$dir_mtime '+%Y-%m-%d %H:%M:%S') older than cutoff (mtime_days=$mtime_days)"
-                    rm -f "$task_line" "${task_line}.log" 2>/dev/null || true
+                    rm -f "$task_file" 2>/dev/null || true
                     continue
                 fi
             fi
@@ -1039,74 +1062,63 @@ analyse_logs() {
     local workers=$(( cores * 80 / 100 ))
     [[ $workers -lt 1 ]] && workers=1
 
-    # Split log files into $workers chunks (at most) for parallel scanning
-    local chunk_count=$workers
     local tmpdir
-    tmpdir=$(mktemp -d "${TMPDIR}/analyse_XXXXXX" 2>/dev/null || mktemp -d)
-    # Initialise per-chunk count files
-    for (( chunk_idx = 0; chunk_idx < chunk_count; chunk_idx++ )); do
-        : > "$tmpdir/chunk_${chunk_idx}.cnt"
-    done
+    tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/analyse_XXXXXX" 2>/dev/null || mktemp -d)
 
-    scan_chunk() {
-        local start=$1 end=$2
-        local local_count=0
-
-        for (( idx = start; idx < end; idx++ )); do
-            local f="${log_files[$idx]}"
-            local file_errors
-            file_errors=$(grep -ciE "rsync error:|error:" "$f" 2>/dev/null || true)
-            if [[ "${file_errors:-0}" -gt 0 ]]; then
-                local_count=$((local_count + file_errors))
-            else
-                # Clean log — nothing to do; caller deletes these after this function returns
-                :
-            fi
-        done
-
-        echo "$local_count" > "$tmpdir/chunk_${start}_to_${end}.cnt"
-    }
-
-    # Launch parallel workers — each handles a contiguous range of log files
+    # Parallel pass: compute each log's error count ONCE and store it.
+    # (Previously the identical grep ran 3x per log: in the parallel scan, the
+    #  errored-task pass, and the clean-log deletion loop.) Each chunk worker
+    #  writes "count<TAB>path" lines to its own result file, so paths with
+    #  spaces stay intact (tab-delimited) and no count is recomputed.
+    local step=$(( (${#log_files[@]} + workers - 1) / workers ))
+    [[ $step -lt 1 ]] && step=1
     local pids=()
-    local step=$(( (${#log_files[@]} + chunk_count - 1) / chunk_count ))
-    if [[ $step -lt 1 ]]; then step=1; fi
+    local chunk_idx
     for (( chunk_idx = 0; chunk_idx < ${#log_files[@]}; chunk_idx += step )); do
         local end=$(( chunk_idx + step ))
         [[ $end -gt ${#log_files[@]} ]] && end=${#log_files[@]}
-        scan_chunk "$chunk_idx" "$end" &
+        (
+            res="$tmpdir/res_${chunk_idx}"
+            : > "$res"
+            for (( idx = chunk_idx; idx < end; idx++ )); do
+                f="${log_files[$idx]}"
+                c=$(grep -ciE "rsync error:|error:" "$f" 2>/dev/null) || c=0
+                printf '%s\t%s\n' "${c:-0}" "$f" >> "$res"
+            done
+        ) &
         pids+=($!)
     done
-
-    # Wait for all workers — counts are written before exit
     for pid in "${pids[@]}"; do
         wait "$pid" || true
     done
 
-    # Sum per-chunk counts into global total
-    for cnt_file in "$tmpdir"/chunk_*_*.cnt; do
-        [[ -f "$cnt_file" ]] || continue
-        local c
-        c=$(cat "$cnt_file")
-        error_count=$((error_count + c))
-    done
+    # Aggregate the single-pass results (no re-grep)
+    local -a err_paths=() clean_paths=()
+    local count path
+    while IFS=$'\t' read -r count path; do
+        [[ -z "$path" ]] && continue
+        count=${count:-0}
+        error_count=$((error_count + count))
+        if [[ "$count" -gt 0 ]]; then
+            err_paths+=("$path")
+        else
+            clean_paths+=("$path")
+        fi
+    done < <(cat "$tmpdir"/res_* 2>/dev/null)
 
-    # Second pass: write errored task basenames (e.g. "task_000042") from log filenames
-    if [[ $error_count -gt 0 ]]; then
-        for f in "${log_files[@]}"; do
-            local file_errors
-            file_errors=$(grep -ciE "rsync error:|error:" "$f" 2>/dev/null || true)
-            if [[ "${file_errors:-0}" -gt 0 ]]; then
-                # Log filename format: task_XXXXX_NNNgb.log → extract "task_XXXXX"
-                local base
-                base=$(basename "$f")
-                local task_name="${base%%_*}"
-                if [[ -n "$err_task_file" ]] && [[ -f "$err_task_file" ]]; then
-                    # Deduplicate (same task may produce multiple entries)
-                    if ! grep -qxF "${task_name}.processing" "$err_task_file" 2>/dev/null; then
-                        echo "${task_name}.processing" >> "$err_task_file"
-                    fi
-                fi
+    # Write errored task names. Log format: task_XXXXX_NNNgb.log -> task_XXXXX
+    # (the previous ${base%%_*} stripped from the FIRST underscore, yielding just "task")
+    if [[ $error_count -gt 0 ]] && [[ -n "$err_task_file" ]]; then
+        for path in "${err_paths[@]}"; do
+            local base
+            base=$(basename "$path")
+            local task_name=""
+            if [[ "$base" =~ ^(task_[0-9]{6})_[0-9]+gb\.log$ ]]; then
+                task_name="${BASH_REMATCH[1]}"
+            fi
+            [[ -z "$task_name" ]] && continue
+            if ! grep -qxF "${task_name}.processing" "$err_task_file" 2>/dev/null; then
+                echo "${task_name}.processing" >> "$err_task_file"
             fi
         done
     fi
@@ -1122,17 +1134,12 @@ analyse_logs() {
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Error Summary: No errors found" >> "$GLOBAL_LOG"
     fi
 
-    # Delete all clean (zero-error) logs; keep errored ones for debugging & retry
-    local clean_count=0 kept_count=0
-    for f in "${log_files[@]}"; do
-        local file_errors
-        file_errors=$(grep -ciE "rsync error:|error:" "$f" 2>/dev/null || true)
-        if [[ "${file_errors:-0}" -eq 0 ]]; then
-            rm -f "$f" 2>/dev/null && ((clean_count++)) || true
-        else
-            ((kept_count++)) || true
-        fi
+    # Delete clean (zero-error) logs; keep errored ones for debugging & retry
+    local clean_count=0
+    for path in "${clean_paths[@]}"; do
+        rm -f "$path" 2>/dev/null && ((clean_count++)) || true
     done
+    local kept_count=${#err_paths[@]}
     log_info "Log scan: kept $kept_count error logs (preserved for debugging), removed $clean_count clean logs"
 
     return $error_count
@@ -1300,6 +1307,9 @@ main() {
     export TMPDIR="${LOG_DIR}/tmp-$(date +%s)"
     mkdir -p "$TMPDIR"
     mkdir -p "$TMPDIR/tlogs"
+    # Per-task content store so failed tasks can be requeued on retry (the
+    # per-job task_queue dirs are deleted before the retry runs).
+    mkdir -p "$TMPDIR/taskcontent"
     #
     # Clean task logs only; do not use rm to avoid /bin/rm: Argument list too long error
     find "$TMPDIR/tlogs" -maxdepth 1 -type f -name "*.log" -delete
@@ -1432,15 +1442,19 @@ main() {
                 local base
                 base=$(basename "$ft_path")
                 [[ "$base" != *.processing ]] && continue
+                local tname="${base%.processing}"
 
-                # .processing files live in $TMPDIR/tlogs from the worker pool run
-                if [[ -f "$ft_path" ]]; then
+                # Read the persisted task content (captured at claim time); the
+                # original .processing file lived in a per-job task_queue that is
+                # deleted before this retry runs.
+                local src_content="$TMPDIR/taskcontent/$tname"
+                if [[ -f "$src_content" ]]; then
                     local task_content
-                    task_content=$(cat "$ft_path" 2>/dev/null) || true
+                    task_content=$(cat "$src_content" 2>/dev/null) || true
                     if [[ -n "$task_content" ]]; then
                         ((next_id++)) || true
                         echo "$task_content" > "${retry_queue}/task_$(printf '%06d' $next_id)"
-                        log_info "Requeued: $(basename "$ft_path") (level=$(echo "$task_content" | cut -d'|' -f1))"
+                        log_info "Requeued: $tname (level=$(echo "$task_content" | cut -d'|' -f1))"
                     fi
                 fi
             done < "$TMPDIR/error_tasks.list"

@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v02-02-00] - 2026-11-29
+
+### Fixed
+- **`--mtime N` filter dropped every intermediate task** — `run_worker_pool()` ran the mtime check *after* renaming the task file to `.processing`, then tested the (now-gone) original path, so `[[ -f "$task_line" ]] || continue` always skipped the task. With `--mtime N` set, every grandchild-and-deeper directory was silently dropped. The task content is now read from the `.processing` file and only directories whose mtime is genuinely older than the cutoff are skipped (level-0 roots/immediate children and `max_depth` targets remain always processed, as designed). Verified: old-mtime grandchild skipped, recent-mtime grandchild processed
+- **Retry list recorded the wrong task name and couldn't be resolved** — two coupled bugs: `analyse_logs()` used `task_name="${base%%_*}"` (strips from the *first* underscore → `task` for every task), and the retry loop then looked up a bare basename in a per-job `task_queue` that had already been deleted. Now `analyse_logs()` extracts the exact `task_XXXXX` from the `task_XXXXX_NNNgb.log` log name, and each task's content is persisted to `$TMPDIR/taskcontent` at claim time (fork-free) so the retry can requeue and re-run only the failed tasks. Verified end-to-end: one failing task requeued & re-attempted, clean tasks not requeued, persistent failure still reported (non-zero exit)
+
+### Performance (no functional change)
+- **Expand: removed per-directory subshells** — `build_task_queue()` canonicalizes the source path once up front (`src_dir=$(cd "$src_dir" && pwd)`), so `fd` emits absolute paths and the per-directory `cd/pwd/dirname/basename` (≈3 fork/exec per directory) is gone (`abs_src_dir="$dir"`)
+- **Pool: O(N²)→O(N) task claiming** — `run_worker_pool()` loads the queue into an array once and advances a pointer instead of running `find|head` over the task dir for every task; the redundant `ln`-based claim (claims are serial — workers never claim) was removed, leaving a single atomic `mv`
+- **Analyse: compute each log's error count once** — `analyse_logs()` runs its per-file `grep -c` a single time (was 3×: parallel scan + errored-task pass + clean-log deletion) and reuses the stored counts; per-chunk workers write `count<TAB>path` so paths with spaces stay intact
+- Full recommendations with per-item gain estimates and validation notes: see `Speeedup.md`
+
+### Notes
+- No outstanding known issues from this change; see `Speeedup.md` for the full recommendation set and remaining lower-priority items
+
 ## [v02-01-00] - 2026-11-29
 
 ### Added
