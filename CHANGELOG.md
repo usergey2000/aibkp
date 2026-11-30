@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`process_task()` plumbing (item 6)** — `task=$(<"$task_file")` builtin (was `cat`); single-quote escaping inlined (`escape_single_quotes()` removed); one `awk` pass extracts the last `total size is N[KMGTP]` (was `grep|tail|grep`); one `awk` pass computes bytes + rounded GB with a 0/0 fallback (was up to 2 awk forks + a `case`). New-vs-old chains verified identical on 11 log shapes
 - **Note:** `eval "rsync_args=(…)"` is deliberately retained — split subtasks carry single-quoted patterns (`--include='name with spaces'`) that must become single argv words; `read -ra` would keep the quotes literal and silently break the include filters. `eval` is a builtin (0 forks) and, with names now quote-escaped at split time, its input is well-formed
 
+### Documentation
+- **README.md: `--mtime N` filter** — new section describing the directory-mtime semantics (directory mtime, not file mtimes; level-0 roots and max-depth targets always processed; skip-log format) with usage, dry-run, and `touch -d` testing examples; also added to the features list and the command-line options table
+
 ### Notes
 - `--delete-after` + chunk filters verified safe: files excluded by the chunk's filter rules are **not** deletion candidates, so sibling chunks' files survive (stale-file case checked too)
 - Pre-existing, deliberately unchanged: task level is the slash count below the source, so the recursive (`-r`) branch in `process_task()` is currently unreachable for `fd`-generated tasks — all transfers run `--dirs`. The new level-aware chunk filters key off the actual execution mode, so they stay correct either way. See `Speeedup.md` (Pre-existing issues, #3)

@@ -8,6 +8,7 @@ A parallel rsync backup system that backs up directory trees using parallel work
 - **Parallel workers**: Controlled concurrency via `--jobs` option (maximum concurrent rsync operations)
 - **Automatic depth detection**: Calculates max depth of source directories with README files
 - **Task size splitting**: Splits tasks exceeding thresholds via `--task-sizegb N` (by size) or `--task-sizenf N` (by file count)
+- **Mtime filtering**: `--mtime N` skips directories whose mtime is older than N days (incremental filtering by directory age)
 - **Log filenames**: Each task produces `{task_filename}_{TSgb}.log` (e.g., `task_0042_5gb.log`)
 - **Filter support**: Different exclude patterns for weekdays vs Saturday
 - **Lock mechanism**: Prevents concurrent runs
@@ -72,6 +73,7 @@ Run with: `./create_test_data.sh`
 | `--depth N` | Maximum directory depth to process (auto-detected if omitted) |
 | `--task-sizegb N` | Split any task exceeding N GB into chunks of ≤ N GB each |
 | `--task-sizenf N` | Split any task with more than N files into chunks of ≤ N files each (complements --task-sizegb) |
+| `--mtime N` | Skip directories whose mtime is older than N days (default: `0` = disabled) |
 
 ## Log filenames
 
@@ -79,6 +81,57 @@ Each backup task produces a log file named `{task_filename}_{TSgb}.log`:
 
 - `{task_filename}` is the queue task ID (e.g., `task_0042`)
 - `{TS}` is the transfer size in GB, rounded to the nearest integer (literal `gb` suffix)
+
+## Mtime filter (`--mtime N`)
+
+Skip directories that have not been modified within the last **N days**
+(`0` = disabled, the default). "Modified" means the **directory's own mtime** —
+i.e. the last time an entry was added to, removed from, or renamed inside it —
+so this is a cheap incremental filter: recently-active directories are backed
+up, stale subtrees are skipped.
+
+### How it works
+
+- Checked **per directory task** in the Pool phase, right after the task is
+  claimed: `stat -c%Y <dir>` < `now − N×86400` → the task is skipped.
+- Skipped directories are logged to the global log and get **no** rsync run
+  and **no** task log:
+  `Skipping 'projectX': mtime 2026-11-01 08:15:32 older than cutoff (mtime_days=30)`
+- The source root and its immediate children are **always** processed (level 0
+  is exempt), as are directories at the max-depth level (they run recursive
+  `-r` and must cover their full subtree).
+- **Caveat:** a directory's mtime does *not* change when the *content* of an
+  existing file inside it is modified — only that file's mtime does. `--mtime`
+  therefore answers "were entries added/removed in this directory within N
+  days?", **not** "does it contain recently modified files?"
+
+### Examples
+
+```bash
+# Back up only directories that changed within the last 7 days
+./ai-backup.sh --mtime 7
+
+# Combine with the usual options
+./ai-backup.sh --jobs 20 --depth 5 --mtime 30
+
+# Dry run to see which directories would be skipped
+./ai-backup.sh --dry-run --mtime 14
+```
+
+Controlling what the filter sees (useful for testing):
+
+```bash
+# Make /data/projectX look 10 days old -> it will be skipped by --mtime 7
+touch -d '10 days ago' /data/projectX
+./ai-backup.sh --mtime 7
+
+# ...but merely editing a file inside it does NOT refresh the directory mtime:
+echo more >> /data/projectX/file.txt    # file mtime = now, dir mtime unchanged
+./ai-backup.sh --mtime 7                # projectX is still skipped
+
+# Adding/removing/renaming an entry (or touching the dir) refreshes it:
+touch /data/projectX                    # dir mtime = now -> projectX is backed up
+```
 
 ## Examples
 
