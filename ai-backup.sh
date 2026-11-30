@@ -692,7 +692,8 @@ process_task() {
 
     local task
     task=$(cat "$task_file")
-    rm -f "$task_file"
+    # Don't delete the .processing file here — retry loop requeues from it on failure
+    # It gets cleaned up at final exit (around line ~1460)
 
     local level src dest rsync_opts task_size_gb
     IFS='|' read -r level src dest rsync_opts task_size_gb <<< "$task"
@@ -820,6 +821,7 @@ run_worker_pool() {
     local max_depth="$4"
     local rsync_opts="$5"
     local mtime_days="${6:-0}"
+    local failed_list_file="${7:-}"  # optional: write failed task names to this file
 
     # Compute mtime cutoff epoch if requested (only subdirs at depth > 0 are filtered)
     local mtime_cutoff=""
@@ -967,6 +969,17 @@ run_worker_pool() {
         fi
     done
 
+    # Write failed tasks to caller output file (if requested)
+    if [[ -n "${7:-}" ]] && { [[ $had_errors -eq 1 ]] || [[ ${#failed_tasks[@]} -gt 0 ]]; }; then
+        for ft in "${failed_tasks[@]}"; do
+            echo "$ft" >> "$7"
+        done
+        # Also add any .processing files still in the queue dir (claimed but never started)
+        find "$(dirname "$ft")" -name "*.processing" -type f 2>/dev/null | while read -r p; do
+            [[ ! -f "${p%.processing}" ]] && echo "$p" >> "$7"
+        done
+    fi
+
     # Report failed tasks to the caller
     if [[ $had_errors -eq 1 ]] || [[ ${#failed_tasks[@]} -gt 0 ]]; then
         for ft in "${failed_tasks[@]}"; do
@@ -983,6 +996,8 @@ run_worker_pool() {
 analyse_logs() {
     local log_dir="$1"
     local error_count=0
+    # Optional: write errored task basenames (task_XXXX) to this file (passed via $2)
+    local err_task_file="${2:-}"
 
     log_info "Scanning logs for errors..."
 
@@ -995,6 +1010,11 @@ analyse_logs() {
     if [[ ${#log_files[@]} -eq 0 ]]; then
         log_info "No log files found to scan"
         return 0
+    fi
+
+    # Prepare errored-task list file (caller decides path, or skip)
+    if [[ -n "$err_task_file" ]]; then
+        : > "$err_task_file"
     fi
 
     # Compute concurrency: 80% of available cores (min 1)
@@ -1015,33 +1035,20 @@ analyse_logs() {
     scan_chunk() {
         local start=$1 end=$2
         local local_count=0
-        local chunk_errors_file="$tmpdir/chunk_${start}_to_${end}.err"
-        : > "$chunk_errors_file"
 
         for (( idx = start; idx < end; idx++ )); do
             local f="${log_files[$idx]}"
             local file_errors
             file_errors=$(grep -ciE "rsync error:|error:" "$f" 2>/dev/null || true)
             if [[ "${file_errors:-0}" -gt 0 ]]; then
-                grep -iE "rsync error:|error:" "$f" 2>/dev/null >> "$chunk_errors_file" || true
                 local_count=$((local_count + file_errors))
             else
-                # Write clean file list (one path per line) for post-scan deletion
-                echo "$f" >> "$tmpdir/clean_chunk_${start}_to_${end}"
+                # Clean log — nothing to do; caller deletes these after this function returns
+                :
             fi
         done
 
         echo "$local_count" > "$tmpdir/chunk_${start}_to_${end}.cnt"
-
-        # Collect error lines from this chunk in a temp file (written serially)
-        if [[ -s "$chunk_errors_file" ]]; then
-            local merged="$tmpdir/merged_chunk_${start}_to_${end}"
-            while IFS= read -r line; do
-                echo "[$(date '+%Y-%m-%d %H:%M:%S')] [ERROR] $line" >> "$merged"
-            done < "$chunk_errors_file"
-        fi
-
-        rm -f "$chunk_errors_file"
     }
 
     # Launch parallel workers — each handles a contiguous range of log files
@@ -1055,13 +1062,12 @@ analyse_logs() {
         pids+=($!)
     done
 
-    # Wait for all workers — counts and merged temp files are written before exit
-    local any_error=0
+    # Wait for all workers — counts are written before exit
     for pid in "${pids[@]}"; do
         wait "$pid" || true
     done
 
-    # Sum per-chunk counts into global total, then write ONE consolidated block to GLOBAL_LOG
+    # Sum per-chunk counts into global total
     for cnt_file in "$tmpdir"/chunk_*_*.cnt; do
         [[ -f "$cnt_file" ]] || continue
         local c
@@ -1069,29 +1075,49 @@ analyse_logs() {
         error_count=$((error_count + c))
     done
 
+    # Second pass: write errored task basenames (e.g. "task_000042") from log filenames
+    if [[ $error_count -gt 0 ]]; then
+        for f in "${log_files[@]}"; do
+            local file_errors
+            file_errors=$(grep -ciE "rsync error:|error:" "$f" 2>/dev/null || true)
+            if [[ "${file_errors:-0}" -gt 0 ]]; then
+                # Log filename format: task_XXXXX_NNNgb.log → extract "task_XXXXX"
+                local base
+                base=$(basename "$f")
+                local task_name="${base%%_*}"
+                if [[ -n "$err_task_file" ]] && [[ -f "$err_task_file" ]]; then
+                    # Deduplicate (same task may produce multiple entries)
+                    if ! grep -qxF "${task_name}.processing" "$err_task_file" 2>/dev/null; then
+                        echo "${task_name}.processing" >> "$err_task_file"
+                    fi
+                fi
+            fi
+        done
+    fi
+
+    rm -rf "$tmpdir"
+
+    log_info "Found $error_count error(s) across ${#log_files[@]} log files"
     if [[ $error_count -gt 0 ]]; then
         log_error "Found $error_count error(s) in backup logs"
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [ERROR] Error Summary: $error_count error(s) found in backup logs" >> "$GLOBAL_LOG"
-        any_error=1
-
-        # Append all collected error lines in one go (preserving worker ordering within each chunk)
-        for merged in "$tmpdir"/merged_chunk_*; do
-            [[ -f "$merged" ]] && cat "$merged" >> "$GLOBAL_LOG"
-        done
     else
         log_info "No errors found in backup logs"
         echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] Error Summary: No errors found" >> "$GLOBAL_LOG"
     fi
 
-    # Remove zero-error logs (they served their purpose); keep error logs for debugging
-    # Workers already classified each file — use their lists directly, no second grep pass
-    for clean_list in "$tmpdir"/clean_chunk_*; do
-        [[ -f "$clean_list" ]] && xargs -a "$clean_list" rm -f < /dev/null 2>/dev/null || true
-        rm -f "$clean_list"
+    # Delete all clean (zero-error) logs; keep errored ones for debugging & retry
+    local clean_count=0 kept_count=0
+    for f in "${log_files[@]}"; do
+        local file_errors
+        file_errors=$(grep -ciE "rsync error:|error:" "$f" 2>/dev/null || true)
+        if [[ "${file_errors:-0}" -eq 0 ]]; then
+            rm -f "$f" 2>/dev/null && ((clean_count++)) || true
+        else
+            ((kept_count++)) || true
+        fi
     done
-
-    # Clean up temp dir
-    rm -rf "$tmpdir"
+    log_info "Log scan: kept $kept_count error logs (preserved for debugging), removed $clean_count clean logs"
 
     return $error_count
 }
@@ -1309,18 +1335,19 @@ main() {
     fi
 
     log_info "Starting backup with $jobs workers, depth=$depth"
-    # Retry loop: repeat transfers for any tasks that encountered errors, up to 5 iterations
-    local had_pool_errors=0 max_retries=5 retry_iteration=0
+    # Retry loop: repeat transfers for any tasks that encountered errors (single pass)
+    local had_pool_errors=0 retry_iteration=0
     while true; do
         ((retry_iteration++)) || true
 
         if [[ $had_pool_errors -eq 1 ]]; then
-            log_info "=== Retry iteration $((retry_iteration - 1))/$max_retries ==="
+            log_info "=== Retry iteration $retry_iteration (only errored tasks) ==="
         fi
 
         # Clean old task logs so analyse_logs only sees this pass's results
         find "$TMPDIR/tlogs" -maxdepth 1 -type f -name "*.log" -delete 2>/dev/null || true
 
+        local had_errors=0
         # Process each backup job (per-job errors accumulate into had_pool_errors)
         for job in "${BACKUP_JOBS[@]}"; do
             IFS='|' read -r src dest <<< "$job"
@@ -1356,33 +1383,59 @@ main() {
             task_count=$(find "$task_queue" -name "task_*" -type f 2>/dev/null | wc -l)
             log_info "Built task queue with $task_count tasks"
 
-            # Run worker pool and track errors
-            if ! run_worker_pool "$task_queue" "$jobs" "$TMPDIR/tlogs" "$depth" "$rsync_opts" "$mtime_days"; then
-                had_pool_errors=1
+            # Run worker pool (don't collect failed_list_file — we rely on error logs for retry decisions)
+            if ! run_worker_pool "$task_queue" "$jobs" "$TMPDIR/tlogs" "$depth" "$rsync_opts" "$mtime_days" ""; then
+                had_errors=1
             fi
 
             # Clean up task queue directory (owned by this function call)
             rm -rf "$task_queue" 2>/dev/null || true
-
         done
 
-        # Analyse logs for errors
-        local error_count
-        analyse_logs "$TMPDIR/tlogs" && error_count=0 || error_count=$?
-        if [[ $error_count -eq 0 ]]; then
+        if [[ $had_errors -eq 0 ]]; then
             log_info "All tasks completed without errors."
+            had_pool_errors=0
             break
         fi
 
-        # Still retries available? Log errors and continue to next iteration
-        if [[ $retry_iteration -ge $max_retries ]]; then
-            log_error "Reached max retry limit ($max_retries) with remaining errors."
+        # Analyse logs for errors — writes errored task basenames to error_tasks.list
+        local error_count
+        analyse_logs "$TMPDIR/tlogs" "$TMPDIR/error_tasks.list" && error_count=0 || error_count=$?
+        if [[ $error_count -eq 0 ]]; then
+            log_info "No errors found in backup logs."
+            had_pool_errors=0
             break
         fi
 
-        local err_file="$LOG_DIR/err_retry_${retry_iteration}_$(date +%H%M%S).sum"
-        grep -ciE 'rsync error:|error:' "$GLOBAL_LOG" > "$err_file" 2>/dev/null || true
-        log_error "Errors remain after iteration $retry_iteration/$max_retries; re-running transfers (next iteration will retry all tasks)..."
+        # Single retry pass: requeue only the tasks whose logs contain errors
+        if [[ -s "$TMPDIR/error_tasks.list" ]]; then
+            local retry_queue
+            retry_queue=$(mktemp -d)
+            local next_id=0
+            while IFS= read -r ft_path; do
+                local base
+                base=$(basename "$ft_path")
+                [[ "$base" != *.processing ]] && continue
+
+                # .processing files live in $TMPDIR/tlogs from the worker pool run
+                if [[ -f "$ft_path" ]]; then
+                    local task_content
+                    task_content=$(cat "$ft_path" 2>/dev/null) || true
+                    if [[ -n "$task_content" ]]; then
+                        ((next_id++)) || true
+                        echo "$task_content" > "${retry_queue}/task_$(printf '%06d' $next_id)"
+                        log_info "Requeued: $(basename "$ft_path") (level=$(echo "$task_content" | cut -d'|' -f1))"
+                    fi
+                fi
+            done < "$TMPDIR/error_tasks.list"
+
+            if [[ $next_id -gt 0 ]]; then
+                had_pool_errors=0
+                run_worker_pool "$retry_queue" "$jobs" "$TMPDIR/tlogs" "$depth" "$rsync_opts" "$mtime_days" "" && : || had_pool_errors=1
+                rm -rf "$retry_queue" 2>/dev/null || true
+            fi
+        fi
+        break  # single retry pass max
     done
 
     # Clean up any leftover .tasks directories from failed runs
@@ -1396,9 +1449,9 @@ main() {
 
     # Analyse FINAL logs for errors (ignore errors to allow script to complete)
     local final_error_count=0
-    if [[ $had_pool_errors -eq 1 ]]; then
+    if [[ $had_pool_errors -eq 1 ]] || [[ $error_count -ne 0 ]]; then
         log_info "Performing final error analysis..."
-        analyse_logs "$TMPDIR/tlogs" || final_error_count=$?
+        analyse_logs "$TMPDIR/tlogs" /dev/null || final_error_count=$?
     fi
 
     # Log job end time

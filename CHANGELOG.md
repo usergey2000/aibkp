@@ -33,6 +33,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Changed
+- **Error-driven retry** — task logs with errors are now kept; only errored tasks are retried (single pass)
+  - `analyse_logs()` writes deduped `.processing` filenames of errored tasks to `$TMPDIR/error_tasks.list` (new `$2` parameter)
+  - Clean (zero-error) logs are deleted; error logs are preserved for debugging and retry mapping
+  - Retry loop reads from `$TMPDIR/error_tasks.list` instead of `failed_tasks.list` (exit-code only)
+  - Eliminated double `retry_iteration++` in the original loop which caused incorrect reporting
+  - Single retry pass is guaranteed by a hard `break` after the retry section
+
+### Changed
 - **2026-11-28** - Copy the global log (sum file) to `lastlog.sum` in LOG_DIR before compressing
   - `lastlog.sum` is now a plain-text copy of the global log, preserved uncompressed for quick inspection
 
