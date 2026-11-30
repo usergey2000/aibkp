@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v02-03-00] - 2026-11-30
+
+### Fixed (split-feature correctness, found while implementing Speeedup.md items 4 & 6)
+- **Split chunk 0 transferred only its last child** — the per-entry loop re-executed `include_list="./"` on **every** iteration, clobbering everything appended before it (both `chunk_subtree()` and `chunk_by_files()`). The `./` seed is now applied once, before the loop
+- **Entries listed after a directory entry were silently dropped** — rsync is first-match-wins, and the old emission put each dir's `--exclude='*'` *before* the later `--include` lines of the same chunk. Emission is now: all `--include` rules first, then a single trailing `--exclude='*'`
+- **File-only chunks transferred the whole tree** — they emitted no `--exclude` at all, and include rules alone do not exclude (verified against rsync 3.x: such a chunk copied the entire source). Every chunk now ends with `--exclude='*'`
+- **Splitting was silently suppressed for `fd`-produced task sources** — `fd` emits directory paths with a trailing slash, so the single-pass size/count attribution awk built a double-slash root prefix, matched nothing, zeroed every child size, and the "total ≤ threshold" check skipped the split. Both chunk functions now strip trailing slashes
+- **Chunk dir filters were level-unaware** — a task that runs recursive (`-r`, level ≥ max_depth) now gets `--include='d/' --include='d/**'` for each dir child (the chunk owns the subtree); non-recursive (`--dirs`) chunks get `--include='d/'` (entry only — content belongs to the deeper task). `--include='d'`/`'d/**'`-alone were proven insufficient against real rsync
+- **Single-quotes in child names broke the filter line** — `--include='it's'` is not valid eval input; names are now single-quote-escaped at emission (`--include='it'\''s'`)
+
+### Performance (Speeedup.md items 4 & 6)
+- **Split phase (item 4, feature-gated on `--task-sizegb`/`--task-sizenf`)** — `chunk_subtree()`/`chunk_by_files()` list immediate children once (was twice), attribute size/count per child in a single `find`+`awk` pass (was one `find`+`stat` subtree walk **per child**), and emit filter lines with zero per-child forks (was `basename`+`dirname`+`sed` per child). Join uses POSIX `FNR==NR` (the WIP used gawk-only `ARGIND`, which zeroes all sizes under mawk/busybox)
+- **`process_task()` plumbing (item 6)** — `task=$(<"$task_file")` builtin (was `cat`); single-quote escaping inlined (`escape_single_quotes()` removed); one `awk` pass extracts the last `total size is N[KMGTP]` (was `grep|tail|grep`); one `awk` pass computes bytes + rounded GB with a 0/0 fallback (was up to 2 awk forks + a `case`). New-vs-old chains verified identical on 11 log shapes
+- **Note:** `eval "rsync_args=(…)"` is deliberately retained — split subtasks carry single-quoted patterns (`--include='name with spaces'`) that must become single argv words; `read -ra` would keep the quotes literal and silently break the include filters. `eval` is a builtin (0 forks) and, with names now quote-escaped at split time, its input is well-formed
+
+### Notes
+- `--delete-after` + chunk filters verified safe: files excluded by the chunk's filter rules are **not** deletion candidates, so sibling chunks' files survive (stale-file case checked too)
+- Pre-existing, deliberately unchanged: task level is the slash count below the source, so the recursive (`-r`) branch in `process_task()` is currently unreachable for `fd`-generated tasks — all transfers run `--dirs`. The new level-aware chunk filters key off the actual execution mode, so they stay correct either way. See `Speeedup.md` (Pre-existing issues, #3)
+
 ## [v02-02-00] - 2026-11-29
 
 ### Fixed

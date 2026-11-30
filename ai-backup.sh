@@ -271,12 +271,6 @@ get_filter() {
     fi
 }
 
-# Escape single quotes in a string for safe embedding in SSH/eval commands
-escape_single_quotes() {
-    local str="$1"
-    echo "${str//\'/\'\\\'\'}"
-}
-
 # Calculate the depth of a directory tree (max depth) - OPTIMIZED
 # Uses fd with --max-depth and wc -l instead of bash loops
 calculate_depth() {
@@ -406,11 +400,14 @@ build_task_queue() {
                 continue  # no splitting needed for this task
             fi
 
-            # Get include/exclude filter lines from chunk_subtree; capture split count on stderr
-            local chunk_lines num_chunks
+            # Get include/exclude filter lines from chunk_subtree; capture split count on stderr.
+            # Tasks at max depth run recursive (-r) and own the subtree; shallower
+            # tasks run --dirs (non-recursive), so only their dir entries transfer.
+            local chunk_lines num_chunks recursive
             local tmp_split_count
             tmp_split_count=$(mktemp)
-            chunk_lines=$(chunk_subtree "$t_src" "$max_bytes" 2>"$tmp_split_count") || true
+            if [[ $t_level -ge $depth ]]; then recursive=1; else recursive=0; fi
+            chunk_lines=$(chunk_subtree "$t_src" "$max_bytes" "$recursive" 2>"$tmp_split_count") || true
             num_chunks=$(grep -oP '__split__:\K[0-9]+' "$tmp_split_count" 2>/dev/null || echo 0)
             rm -f "$tmp_split_count"
             if [[ $num_chunks -le 1 ]]; then
@@ -450,11 +447,14 @@ build_task_queue() {
                 continue  # no splitting needed for this task
             fi
 
-            # Get include/exclude filter lines from chunk_by_files; capture split count on stderr
-            local chunk_lines num_chunks
+            # Get include/exclude filter lines from chunk_by_files; capture split count on stderr.
+            # Tasks at max depth run recursive (-r) and own the subtree; shallower
+            # tasks run --dirs (non-recursive), so only their dir entries transfer.
+            local chunk_lines num_chunks recursive
             local tmp_split_count
             tmp_split_count=$(mktemp)
-            chunk_lines=$(chunk_by_files "$t_src" "$task_size_nf" 2>"$tmp_split_count") || true
+            if [[ $t_level -ge $depth ]]; then recursive=1; else recursive=0; fi
+            chunk_lines=$(chunk_by_files "$t_src" "$task_size_nf" "$recursive" 2>"$tmp_split_count") || true
             num_chunks=$(grep -oP '__split__:\K[0-9]+' "$tmp_split_count" 2>/dev/null || echo 0)
             rm -f "$tmp_split_count"
             if [[ $num_chunks -le 1 ]]; then
@@ -486,41 +486,42 @@ build_task_queue() {
 chunk_subtree() {
     local src_dir="$1"
     local max_bytes="$2"
+    # Normalize: callers may pass a trailing slash (fd emits dir paths with
+    # one). The size-attribution awk builds its root prefix from src_dir, so
+    # a double slash there breaks the prefix match and zeroes every size
+    # (silently suppressing the split).
+    while [[ "$src_dir" == */ && "$src_dir" != "/" ]]; do src_dir="${src_dir%/}"; done
+    # recursive=1 when the task runs with -r (level == max_depth): chunks then
+    # own the full subtree and must include each dir child's content ('d/**').
+    local recursive="${3:-0}"
 
-    # Collect total size for each immediate child directory or file
-    local tmp_entries
-    tmp_entries=$(mktemp)
-
-    local is_file_root=0
-    local children
-    children=$(find "$src_dir" -maxdepth 1 -not -path "$src_dir" \( -type f -o -type d \) -print0 2>/dev/null)
-    if [[ -z "$children" ]]; then
-        rm -f "$tmp_entries"
+    # Immediate children (files + dirs), listed ONCE (was listed twice). NUL-delimited.
+    local tmp_children tmp_sizes tmp_map
+    tmp_children=$(mktemp); tmp_sizes=$(mktemp); tmp_map=$(mktemp)
+    find "$src_dir" -maxdepth 1 -mindepth 1 \( -type f -o -type d \) -print0 2>/dev/null > "$tmp_children"
+    if [[ ! -s "$tmp_children" ]]; then
+        rm -f "$tmp_children" "$tmp_sizes" "$tmp_map"
         return 0
     fi
 
-    # Check if this is a root-level task (immediate files present = --dirs mode)
-    while IFS= read -r -d '' child; do
-        if [[ -f "$child" ]]; then
-            is_file_root=1
-            break
-        fi
-    done <<< "$children"
+    # Sum file sizes per top-level child in ONE pass (was one find+stat per child).
+    # Immediate files map to themselves; files inside a dir map to that dir.
+    find "$src_dir" -type f -printf '%s\t%p\n' 2>/dev/null |
+        awk -F'\t' -v root="$src_dir" '
+            { p=$2; pre=root"/"
+              if (substr(p,1,length(pre))==pre) p=substr(p,length(pre)+1)
+              i=index(p,"/"); child=(i>0)?substr(p,1,i-1):p
+              sum[child]+=$1 }
+            END { for (c in sum) print c "\t" sum[c] }' > "$tmp_map"
 
-    # Build array of "name\tsize" per immediate child (use stat for real sizes)
-    local tmp_sizes
-    tmp_sizes=$(mktemp)
-    while IFS= read -r -d '' child; do
-        [[ "$child" == "$src_dir" ]] && continue
-        local csize=0
-        if [[ -f "$child" ]]; then
-            csize=$(stat -c%s "$child" 2>/dev/null || echo 0)
-        elif [[ -d "$child" ]]; then
-            # Sum all files in subtree
-            csize=$(find "$child" -type f -exec stat -c%s {} + 2>/dev/null | awk '{s+=$1} END {print s+0}')
-        fi
-        printf '%s\t%s\n' "$(basename "$child")" "$csize" >> "$tmp_sizes"
-    done < <(find "$src_dir" -maxdepth 1 -not -path "$src_dir" \( -type f -o -type d \) -print0 2>/dev/null)
+    # Join children (in find order) with their size; empty dirs -> 0. No per-child fork.
+    # FNR==NR is POSIX-portable (ARGIND is gawk-only); an empty map means the
+    # tree has no files, in which case the empty result / no-split is correct.
+    tr '\0' '\n' < "$tmp_children" |
+        awk -F'\t' '
+            FNR==NR { map[$1]=$2; next }
+            { p=$0; sub(/^.*\//,"",p); print p "\t" ((p in map) ? map[p] : 0) }
+        ' "$tmp_map" - > "$tmp_sizes"
 
     local total_bytes=0
     while IFS=$'\t' read -r _name sz; do
@@ -528,7 +529,7 @@ chunk_subtree() {
     done < "$tmp_sizes"
 
     if [[ $total_bytes -le $max_bytes ]]; then
-        rm -f "$tmp_entries" "$tmp_sizes"
+        rm -f "$tmp_children" "$tmp_sizes" "$tmp_map"
         return 0  # no splitting needed
     fi
 
@@ -555,39 +556,54 @@ chunk_subtree() {
         echo "$src_dir/$name" >> "${tmp_chunks}.${chunk_idx}"
     done < "$tmp_sizes"
 
-    rm -f "$tmp_entries" "$tmp_sizes"
+    rm -f "$tmp_children" "$tmp_sizes" "$tmp_map"
 
     # Output one rsync filter line per chunk, then return number of new tasks (num_chunks-1)
+    #
+    # Filter order is significant: rsync applies the FIRST matching rule, so
+    # every --include must precede the single trailing --exclude='*' (a dir
+    # listed after another dir's --exclude='*' would be dropped entirely).
+    #   non-recursive chunk (--dirs): dir child 'd/' transfers the directory
+    #     entry only; its content is a separate, deeper task's job.
+    #   recursive chunk (-r, level == max_depth): the chunk owns the subtree,
+    #     so a dir child needs 'd/' + 'd/**' to pull its content in as well.
+    # (Verified against rsync 3.x: 'd/**' alone matches nothing; 'd' +
+    #  'd/**' + trailing '*' transfers the dir and everything inside it.)
     for ((c=0; c<num_chunks; c++)); do
         local chunk_file="${tmp_chunks}.${c}"
         [[ -f "$chunk_file" ]] || continue
 
-        local include_list=""
         local entries
         entries=$(cat "$chunk_file")
+
+        local include_list=""
+        if [[ $c -eq 0 ]]; then
+            include_list="./"  # "." first include for traversal
+        fi
+
+        # Every entry is a direct child ("$src_dir/<name>"), so the include
+        # pattern is the bare child name — no basename/dirname/sed needed.
+        # Escape single quotes in names so the line stays well-formed when
+        # eval'd into rsync args in process_task (e.g. --include='it'\''s').
         while IFS= read -r entry; do
             [[ -z "$entry" ]] && continue
-            local base
-            base=$(basename "$entry")
-            local parent_dir
-            parent_dir=$(dirname "$entry" | sed "s|^${src_dir}/\?.*|.|")
-
-            # Ensure "." is always first include for traversal
-            if [[ $c -eq 0 ]]; then
-                include_list="./"
-            fi
-
-            if [[ "$parent_dir" == "." ]]; then
-                include_list="${include_list} --include='${base}'"
-            else
-                # Need parent path components so rsync can descend
-                include_list="${include_list} --include='${parent_dir}' --include='${parent_dir}/${base}/'"
-            fi
-
+            local base="${entry##*/}"
+            base="${base//\'/\'\\\'\'}"
             if [[ -d "$entry" ]]; then
-                include_list="${include_list} --exclude='*'"
+                if [[ $recursive -eq 1 ]]; then
+                    include_list="${include_list} --include='${base}/' --include='${base}/**'"
+                else
+                    include_list="${include_list} --include='${base}/'"
+                fi
+            else
+                include_list="${include_list} --include='${base}'"
             fi
         done <<< "$entries"
+        # A trailing --exclude='*' is MANDATORY: rsync include rules alone do
+        # not exclude non-matching entries (verified against rsync 3.x — a
+        # file-only chunk without it transfers the whole tree), so every
+        # chunk must end with it to keep the chunk boundaries intact.
+        include_list="${include_list} --exclude='*'"
 
         echo " ${include_list}"
     done
@@ -605,30 +621,42 @@ chunk_subtree() {
 chunk_by_files() {
     local src_dir="$1"
     local max_files="$2"
+    # Normalize: callers may pass a trailing slash (fd emits dir paths with
+    # one). The count-attribution awk builds its root prefix from src_dir, so
+    # a double slash there breaks the prefix match and zeroes every count
+    # (silently suppressing the split).
+    while [[ "$src_dir" == */ && "$src_dir" != "/" ]]; do src_dir="${src_dir%/}"; done
+    # recursive=1 when the task runs with -r (level == max_depth): chunks then
+    # own the full subtree and must include each dir child's content ('d/**').
+    local recursive="${3:-0}"
 
-    # Collect total size for each immediate child directory or file
-    local tmp_sizes
-    tmp_sizes=$(mktemp)
-
-    local children
-    children=$(find "$src_dir" -maxdepth 1 -not -path "$src_dir" \( -type f -o -type d \) -print0 2>/dev/null)
-    if [[ -z "$children" ]]; then
-        rm -f "$tmp_sizes"
+    # Immediate children (files + dirs), listed ONCE (was listed twice). NUL-delimited.
+    local tmp_children tmp_sizes tmp_map
+    tmp_children=$(mktemp); tmp_sizes=$(mktemp); tmp_map=$(mktemp)
+    find "$src_dir" -maxdepth 1 -mindepth 1 \( -type f -o -type d \) -print0 2>/dev/null > "$tmp_children"
+    if [[ ! -s "$tmp_children" ]]; then
+        rm -f "$tmp_children" "$tmp_sizes" "$tmp_map"
         return 0
     fi
 
-    # Build array of "name|file_count" per immediate child
-    while IFS= read -r -d '' child; do
-        [[ "$child" == "$src_dir" ]] && continue
-        local fcount=0
-        if [[ -f "$child" ]]; then
-            fcount=1
-        elif [[ -d "$child" ]]; then
-            # Count all files in subtree (not limited to maxdepth 1)
-            fcount=$(find "$child" -type f 2>/dev/null | wc -l)
-        fi
-        printf '%s\t%s\n' "$(basename "$child")" "$fcount" >> "$tmp_sizes"
-    done < <(find "$src_dir" -maxdepth 1 -not -path "$src_dir" \( -type f -o -type d \) -print0 2>/dev/null)
+    # Count files per top-level child in ONE pass (was one find per child).
+    # Immediate files map to themselves; files inside a dir map to that dir.
+    find "$src_dir" -type f 2>/dev/null |
+        awk -v root="$src_dir" '
+            { p=$0; pre=root"/"
+              if (substr(p,1,length(pre))==pre) p=substr(p,length(pre)+1)
+              i=index(p,"/"); child=(i>0)?substr(p,1,i-1):p
+              count[child]++ }
+            END { for (c in count) print c "\t" count[c] }' > "$tmp_map"
+
+    # Join children (in find order) with their file count; empty dirs -> 0. No per-child fork.
+    # FNR==NR is POSIX-portable (ARGIND is gawk-only); an empty map means the
+    # tree has no files, in which case the empty result / no-split is correct.
+    tr '\0' '\n' < "$tmp_children" |
+        awk -F'\t' '
+            FNR==NR { map[$1]=$2; next }
+            { p=$0; sub(/^.*\//,"",p); print p "\t" ((p in map) ? map[p] : 0) }
+        ' "$tmp_map" - > "$tmp_sizes"
 
     local total_files=0
     while IFS=$'\t' read -r _name sz; do
@@ -636,7 +664,7 @@ chunk_by_files() {
     done < "$tmp_sizes"
 
     if [[ $total_files -le $max_files ]]; then
-        rm -f "$tmp_sizes"
+        rm -f "$tmp_children" "$tmp_sizes" "$tmp_map"
         return 0  # no splitting needed
     fi
 
@@ -663,39 +691,54 @@ chunk_by_files() {
         echo "$src_dir/$name" >> "${tmp_chunks}.${chunk_idx}"
     done < "$tmp_sizes"
 
-    rm -f "$tmp_sizes"
+    rm -f "$tmp_children" "$tmp_sizes" "$tmp_map"
 
     # Output one rsync filter line per chunk, then return number of new tasks (num_chunks-1)
+    #
+    # Filter order is significant: rsync applies the FIRST matching rule, so
+    # every --include must precede the single trailing --exclude='*' (a dir
+    # listed after another dir's --exclude='*' would be dropped entirely).
+    #   non-recursive chunk (--dirs): dir child 'd/' transfers the directory
+    #     entry only; its content is a separate, deeper task's job.
+    #   recursive chunk (-r, level == max_depth): the chunk owns the subtree,
+    #     so a dir child needs 'd/' + 'd/**' to pull its content in as well.
+    # (Verified against rsync 3.x: 'd/**' alone matches nothing; 'd' +
+    #  'd/**' + trailing '*' transfers the dir and everything inside it.)
     for ((c=0; c<num_chunks; c++)); do
         local chunk_file="${tmp_chunks}.${c}"
         [[ -f "$chunk_file" ]] || continue
 
-        local include_list=""
         local entries
         entries=$(cat "$chunk_file")
+
+        local include_list=""
+        if [[ $c -eq 0 ]]; then
+            include_list="./"  # "." first include for traversal
+        fi
+
+        # Every entry is a direct child ("$src_dir/<name>"), so the include
+        # pattern is the bare child name — no basename/dirname/sed needed.
+        # Escape single quotes in names so the line stays well-formed when
+        # eval'd into rsync args in process_task (e.g. --include='it'\''s').
         while IFS= read -r entry; do
             [[ -z "$entry" ]] && continue
-            local base
-            base=$(basename "$entry")
-            local parent_dir
-            parent_dir=$(dirname "$entry" | sed "s|^${src_dir}/\?.*|.|")
-
-            # Ensure "." is always first include for traversal
-            if [[ $c -eq 0 ]]; then
-                include_list="./"
-            fi
-
-            if [[ "$parent_dir" == "." ]]; then
-                include_list="${include_list} --include='${base}'"
-            else
-                # Need parent path components so rsync can descend
-                include_list="${include_list} --include='${parent_dir}' --include='${parent_dir}/${base}/'"
-            fi
-
+            local base="${entry##*/}"
+            base="${base//\'/\'\\\'\'}"
             if [[ -d "$entry" ]]; then
-                include_list="${include_list} --exclude='*'"
+                if [[ $recursive -eq 1 ]]; then
+                    include_list="${include_list} --include='${base}/' --include='${base}/**'"
+                else
+                    include_list="${include_list} --include='${base}/'"
+                fi
+            else
+                include_list="${include_list} --include='${base}'"
             fi
         done <<< "$entries"
+        # A trailing --exclude='*' is MANDATORY: rsync include rules alone do
+        # not exclude non-matching entries (verified against rsync 3.x — a
+        # file-only chunk without it transfers the whole tree), so every
+        # chunk must end with it to keep the chunk boundaries intact.
+        include_list="${include_list} --exclude='*'"
 
         echo " ${include_list}"
     done
@@ -713,7 +756,7 @@ process_task() {
     local max_depth="$3"
 
     local task
-    task=$(cat "$task_file")
+    task=$(<"$task_file")
     # Don't delete the .processing file here — the task's content is persisted to
     # $TMPDIR/taskcontent at claim time for the retry pass; the .processing file
     # itself is cleaned up at final exit.
@@ -767,8 +810,7 @@ process_task() {
     # Log the command (with rsync-path for remote)
     if [[ $is_remote -eq 1 ]]; then
         log_info "Task $worker_id: rsync $rsync_opts_str '$src/' '$dest'"
-        local escaped_path
-        escaped_path=$(escape_single_quotes "$remote_path")
+        local escaped_path="${remote_path//\'/\'\\\'\'}"
         echo "Running: ssh -n $remote_host \"mkdir -p '$escaped_path' \" " >> "$tmp_log"
         echo "Running: rsync $rsync_opts_str '$src/' '$dest'" >> "$tmp_log"
     else
@@ -777,15 +819,20 @@ process_task() {
     fi
     echo "DEBUG: remote_path='$remote_path', is_remote=$is_remote" >> "$tmp_log"
 
-    # Execute rsync with proper quoting of options array
+    # Execute rsync with proper quoting of options array.
+    # eval is required (and is a bash builtin, so it costs no forks): split
+    # subtasks carry single-quoted filter patterns like --include='name with
+    # spaces' that must collapse to single argv words. `read -ra` would keep
+    # the quote characters literal and silently break the include filters, so
+    # it is not a safe substitute. Names are single-quote-escaped at split
+    # time (chunk_subtree / chunk_by_files), keeping the eval input well-formed.
     local rsync_args
     eval "rsync_args=($rsync_opts_str)"
 
     local result=0
     if [[ $is_remote -eq 1 ]]; then
         # Remote destination - create directory first via SSH, then rsync
-        local escaped_path
-        escaped_path=$(escape_single_quotes "$remote_path")
+        local escaped_path="${remote_path//\'/\'\\\'\'}"
         ssh -n "$remote_host" "mkdir -p '$escaped_path'" 2>/dev/null || true
         rsync "${rsync_args[@]}" "$src/" "$dest/" >> "$tmp_log" 2>&1 || result=$?
     else
@@ -799,29 +846,26 @@ process_task() {
     # Extract total bytes from rsync output ("total size is N" or "total size is X[K|M|G|T]").
     # Handle both plain numbers and human-readable suffixes (rsync -h).
     local raw_total=""
-    raw_total=$(grep -oE 'total size is [0-9]+\.?[0-9]*[KMGTP]?%'? "$tmp_log" | tail -1 | grep -oE '[0-9]+\.?[0-9]*[KMGTP]?' || true)
+    # Single awk pass (was grep|tail|grep): extract the last "total size is N[KMGTP]" value
+    raw_total=$(awk 'match($0, /total size is [0-9]+\.?[0-9]*[KMGTP]?%?/) {
+            v = substr($0, RSTART, RLENGTH); sub(/^total size is /, "", v); sub(/%$/, "", v); last = v
+        } END { if (last != "") print last }' "$tmp_log" 2>/dev/null)
 
-    local bytes_transferred=0
+    # Compute bytes (honouring a K/M/G/T suffix) and rounded GB in ONE awk pass
+    # (was up to 2 awk forks). Falls back to 0/0 on any anomaly.
+    local bytes_transferred=0 ts_gb=0
     if [[ -n "$raw_total" ]]; then
-        # Parse number and optional suffix
-        local num="${raw_total%%[KkMmGgTtPp]*}"
-        local suffix="${raw_total##*[0-9.]}"
-        case "${suffix^^}" in
-            K) bytes_transferred=$(awk "BEGIN {printf \"%d\", $num * 1024}") ;;
-            M) bytes_transferred=$(awk "BEGIN {printf \"%d\", $num * 1048576}") ;;
-            G) bytes_transferred=$(awk "BEGIN {printf \"%d\", $num * 1073741824}") ;;
-            T) bytes_transferred=$(awk "BEGIN {printf \"%d\", $num * 1099511627776}") ;;
-            *) bytes_transferred="$(( num ))" ;;
-        esac
+        read -r bytes_transferred ts_gb <<<"$(awk -v v="$raw_total" 'BEGIN{
+            m=1; s=v
+            if      (s ~ /[Kk]$/) { sub(/[Kk]$/,"",s); m=1024 }
+            else if (s ~ /[Mm]$/) { sub(/[Mm]$/,"",s); m=1048576 }
+            else if (s ~ /[Gg]$/) { sub(/[Gg]$/,"",s); m=1073741824 }
+            else if (s ~ /[Tt]$/) { sub(/[Tt]$/,"",s); m=1099511627776 }
+            bytes=(s+0)*m
+            printf "%d %d\n", bytes, int(bytes/1073741824+0.5) }')"
     fi
-
-    # Convert bytes to GB rounded to nearest integer
-    local ts_gb=""
-    if [[ $bytes_transferred -gt 0 ]]; then
-        ts_gb=$(awk "BEGIN {printf \"%d\", int($bytes_transferred / 1073741824 + 0.5)}")
-    else
-        ts_gb="0"
-    fi
+    [[ "$bytes_transferred" =~ ^[0-9]+$ ]] || bytes_transferred=0
+    [[ "$ts_gb" =~ ^[0-9]+$ ]] || ts_gb=0
 
     # Final log filename: taskfilename_TSgb.log (e.g. task_000042_5gb.log)
     local final_log="$log_dir/${task_filename}_${ts_gb}gb.log"

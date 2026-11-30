@@ -38,19 +38,26 @@ Status legend: ✅ **implemented & validated** · ◻ not yet done.
 
 ## Tier 2 — medium impact
 
-### 4. ◻ Splitting re-walks each child's *full subtree* (feature-gated)
-- `chunk_subtree` / `chunk_by_files` call `find "$child" …` once **per immediate child**, so a dir with 50 deep children = 50 full-subtree walks; they also list the `-maxdepth 1` children **twice**.
-- **Fix:** one `fd`/`find -print0` pass for children, batch sizes via `-exec stat -c%s {} +`, drop the duplicate listing.
-- **Estimate:** only when `--task-sizegb` / `--task-sizenf` is on; can roughly halve the split phase on deep trees; 0 otherwise.
+### 4. ✅ Splitting re-walks each child's *full subtree* (feature-gated)
+- **Was:** `chunk_subtree` / `chunk_by_files` called `find "$child" …` once **per immediate child** (50 deep children = 50 full-subtree walks), listed the `-maxdepth 1` children **twice**, and forked `basename`/`dirname`/`sed` **per child** when emitting filter lines.
+- **Fix (done):** children listed once (`find -print0`); size/count attributed per child in **one** `find -printf` + `awk` pass (was `find`+`stat` per child); emission uses `${entry##*/}` with **zero per-child forks**; `FNR==NR` join (POSIX, not gawk-only `ARGIND`); trailing-slash normalization (fd emits dir paths with `/`).
+- **Correctness bugs found & fixed in the same code** (all verified empirically against rsync 3.x):
+  1. chunk-0 loop re-ran `include_list="./"` on **every** iteration, clobbering previously appended entries — chunk 0 transferred only its *last* child (silent data loss).
+  2. filter order: a dir's `--exclude='*'` came *before* later `--include` lines; first-match-wins dropped **every entry listed after the first dir**. Now: all `--include`s, then one trailing `--exclude='*'`.
+  3. file-only chunks emitted **no** `--exclude='*'` at all — include rules alone don't exclude, so such a chunk transferred the **whole tree**. Now every chunk ends with `--exclude='*'`.
+  4. chunk filters are now level-aware: tasks that run `-r` (level ≥ max_depth) get `--include='d/' --include='d/**'` for dir children (the chunk owns the subtree); `--dirs` tasks get `--include='d/'` (entry only — content is a deeper task's job).
+  5. child names with single quotes emitted unescaped `--include='it's'` lines that broke word-splitting when `eval`'d; names are now quote-escaped at emission.
+- **Estimate:** only when `--task-sizegb` / `--task-sizenf` is on; removed ~3 forks/child in size accounting + ~3 forks/child in emission; correctness fixes are the main win.
 
 ### 5. ✅ (folded into #2) `ln` claim step removed
 - Claims are serial (workers never claim), so `ln`→`rm`→`mv` (3 forks) + its `sleep 0.05` race branches were pure overhead.
 - **Estimate:** 1 fork + a few dead `sleep`s removed per task; small but free; closes a (harmless) race window.
 
-### 6. ◻ `process_task` per-task plumbing forks
-- Per task: `eval` to split opts, `grep|tail|grep` for the "total size" line, 2–3 `awk` byte-conversions, `escape_single_quotes`.
-- **Fix:** bash `$(( ))` for the byte math; single `awk`/`sed` for the size line; `read -ra` instead of `eval` (also safer).
-- **Estimate:** for 5k–10k tasks removes ~30–50k forks → a few seconds; also removes an `eval`.
+### 6. ✅ `process_task` per-task plumbing forks
+- **Was:** `cat` to read the task, `escape_single_quotes()` (fork) per remote task, `grep|tail|grep` for the "total size" line, up to 2 `awk` byte-conversions.
+- **Fix (done):** `task=$(<"$task_file")` (builtin); inline `${var//\'/...}` escaping (function removed); **one** `awk` pass extracts the last `total size is N[KMGTP]`; **one** `awk` pass computes bytes + rounded GB (with sane 0/0 fallback); output validated against the old chain on 11 log shapes (plain bytes, K/M/G/T, decimals, multi-line, empty — all identical).
+- **`eval` intentionally kept** for building `rsync_args`: split subtasks carry single-quoted patterns like `--include='name with spaces'` that must collapse to single argv words — `read -ra` would keep the quote characters *literal* and silently break the include filters. `eval` is a bash builtin (0 forks), and with names now quote-escaped at split time (item 4) its input is well-formed.
+- **Estimate:** ~3–4 forks removed per task (5k–10k tasks → tens of thousands of forks), no `eval` removed (see above).
 
 ---
 
@@ -74,6 +81,17 @@ Status legend: ✅ **implemented & validated** · ◻ not yet done.
 - Isolated `analyse_logs()` test (real function extracted) with clean + errored logs:
   - #3 — returns 3 (1+2 error lines), kept the 2 errored logs, deleted the 2 clean logs, exactly one `grep -c` in the function.
 
+## Validation performed (for #4, #6)
+- `bash -n` passes.
+- Isolated `chunk_subtree` / `chunk_by_files` (extracted from the live script) on a synthetic tree with `sp ace` and `it's` names, thresholds forcing 3 chunks, both `recursive=0` and `recursive=1`:
+  - every emitted filter line `eval`'d exactly as `process_task` does, then `rsync -n`'d: **union of chunks == exact coverage, zero overlap** in all 8 cases (GB/NF × dirs/-r).
+  - filter semantics proven against real rsync 3.x first: first-match-wins ordering, `d/**`-alone-matches-nothing, `d/`+`d/**` idiom, include-only-does-not-exclude, and `--delete-after` + chunk filters (excluded files are *not* deletion candidates — safe).
+- New-vs-old "total size is" parse chains compared on 11 log shapes: identical results.
+- End-to-end (copy with inline `BACKUP_JOBS`):
+  - GB split `--dry-run --depth 2 --task-sizegb 1`: 10 tasks (root→4 chunks + 1.2 GB `a/sub`→own chunk), `1gb`/`0gb` log names correct, exit 0.
+  - NF split real run `--task-sizenf 3`: `diff -r` of destination vs source — **exact match** (spaces/quotes intact).
+  - Error/retry: unreadable file → rsync code 23 → `Requeued: task_000000` → re-attempted → non-zero exit.
+
 ## How to measure on your data
 `--dry-run` runs the full orchestration but does no writes, so it measures overhead cleanly:
 ```bash
@@ -93,6 +111,14 @@ Compare before/after per item (they're independent). On a wide/deep tree, #2 and
    skipped. Verified: old-mtime grandchild skipped, recent-mtime grandchild processed.
    (Note the level semantics: level 0 = immediate children of the source, so the mtime filter
    only applies to level ≥ 1 by design.)
+3. **`process_task`'s recursive (`-r`) branch is currently unreachable** — *observed, deliberately not changed.*
+   Task level is the **slash count** below the source (`rel_depth="${rel_path//[^\/]/}"`), so a
+   directory *D* levels deep gets level *D−1*, while `fd` only emits directories at depth ≤
+   `--depth`. No generated task can ever reach `level == max_depth`, so every chunk/backup
+   transfer runs with `--dirs` (non-recursive). The new level-aware chunk filters
+   (item 4) key off the *actual* execution mode (`level ≥ max_depth` ⟺ `-r`), so they stay
+   correct either way. Not "fixed" because the documented mtime-filter semantics
+   ("level 0 = immediate children") depend on this exact off-by-one.
 2. **Retry list recorded the wrong name and couldn't be resolved** — **FIXED in this change.**
    Two coupled bugs: `analyse_logs()` used `task_name="${base%%_*}"` (strips from the *first*
    underscore, so `task_000002_1gb.log` → `task`), and the retry loop then looked up a bare basename
