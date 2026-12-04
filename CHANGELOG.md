@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [v02-04-00] - 2026-12-03
+
+### Changed — retry pass now loops only over `error_tasks.list`, using the failed tasks' own content
+- **Retry task list is built directly from the failed `.processing` files** — the retry pass loops only over `error_tasks.list` and requeues each entry by reading the content of that task's `.processing` file (which *is* the task line). The per-job queue dirs are now kept until the retry pass has read them and removed after (previously each queue dir was deleted right after its job's pool run, which is why the retry relied on the indirect content store below)
+- **`$TMPDIR/taskcontent` store removed** — it was only needed because the queue dirs went away before the retry. This also removes one small file write per task from the pool's claim loop (10k tasks → 10k fewer writes per run)
+- **Retry now runs in its own log dir; final analysis scans ONLY the retry logs** — the pass-1 error logs (deliberately kept in `tlogs` for debugging) are no longer re-grepped after the retry. This removes the wasted re-scan of large `-v` logs and stops the kept pass-1 error logs from being re-counted
+
+### Fixed
+- **Retry exited non-zero even when it succeeded** — the final analysis re-scanned the kept pass-1 error logs, so a task that failed in pass 1 and was fixed by the retry still made the script exit 1. Now a successful retry exits 0; a still-failing retry exits 1 (verified: transient failure fixed before retry → exit 0)
+- **Multi-job retry lost or mis-resolved colliding task IDs** — the old content store was keyed by bare task basename, so with multiple `BACKUP_JOBS` entries, job B's `task_000001` clobbered job A's in the store and the retry requeued only one (or the wrong) task. The retry now resolves the basename across **all** kept queue dirs and requeues **every** matching `.processing` file (verified: two jobs, same failing task → both requeued)
+- **Pool failure with no mappable task log exited 0** — a pool-level error whose logs match no task (or have no error text) was swallowed. Now it sets the pool-error flag and the script exits non-zero
+
+### Cleanup
+- **Vestigial retry-loop scaffolding removed** — the `while true` / `retry_iteration` / "Retry iteration N" / "clean old logs" block had exactly one live iteration (every path `break`ed after the inline retry). The flow is now linear: pass 1 → analyse → single retry over `error_tasks.list` → final analysis of the retry logs
+
+### Validation
+- `bash -n` clean
+- 12-assertion suite (copy with `BACKUP_JOBS` redefined inline, per dev rule):
+  - clean run: exit 0, dest == src, no retry, no `taskcontent` dir
+  - persistent failure (`chmod 000` file): exactly the failed task requeued from its `.processing` content, clean tasks not requeued, final analysis ran, exit 1
+  - transient failure (file made readable between pass 1 and retry): retry ran, exit 0
+  - two jobs sharing the same failing task basename: both `.processing` files requeued (2)
+
 ## [v02-03-00] - 2026-11-30
 
 ### Fixed (split-feature correctness, found while implementing Speeedup.md items 4 & 6)

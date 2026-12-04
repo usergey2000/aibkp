@@ -742,9 +742,9 @@ process_task() {
 
     local task
     task=$(<"$task_file")
-    # Don't delete the .processing file here — the task's content is persisted to
-    # $TMPDIR/taskcontent at claim time for the retry pass; the .processing file
-    # itself is cleaned up at final exit.
+    # Don't delete the .processing file here — the retry pass reads the failed
+    # task's content straight from it; the queue dir holding it is removed only
+    # after the retry pass has run.
 
     local level src dest rsync_opts task_size_gb
     IFS='|' read -r level src dest rsync_opts task_size_gb <<< "$task"
@@ -967,15 +967,6 @@ run_worker_pool() {
             # Already moved / gone (defensive); skip to the next task
             continue
         fi
-
-        # Persist this task's content (fork-free) so the post-run retry can requeue
-        # it by name — the per-job task_queue is deleted before that retry, so its
-        # .processing files can no longer be read back.
-        local tc_name="${task_file##*/}"
-        tc_name="${tc_name%.processing}"
-        local tc_content=""
-        IFS= read -r tc_content < "$task_file" || true
-        printf '%s\n' "$tc_content" > "$TMPDIR/taskcontent/$tc_name" 2>/dev/null || true
 
         # Mtime filter: skip dirs older than cutoff (depth > 0, NOT at max_depth)
         if [[ -n "$mtime_cutoff" ]]; then
@@ -1336,9 +1327,6 @@ main() {
     export TMPDIR="${LOG_DIR}/tmp-$(date +%s)"
     mkdir -p "$TMPDIR"
     mkdir -p "$TMPDIR/tlogs"
-    # Per-task content store so failed tasks can be requeued on retry (the
-    # per-job task_queue dirs are deleted before the retry runs).
-    mkdir -p "$TMPDIR/taskcontent"
     #
     # Clean task logs only; do not use rm to avoid /bin/rm: Argument list too long error
     find "$TMPDIR/tlogs" -maxdepth 1 -type f -name "*.log" -delete
@@ -1389,112 +1377,123 @@ main() {
         fi
     fi
 
-    local had_pool_errors=0 retry_iteration=0 error_count=0
+    local had_pool_errors=0 error_count=0 final_error_count=0
 
     log_info "Starting backup with $jobs workers, depth=$depth"
-    while true; do
-        ((retry_iteration++)) || true
 
-        if [[ $had_pool_errors -eq 1 ]]; then
-            log_info "=== Retry iteration $retry_iteration (only errored tasks) ==="
+    # ---- Pass 1: run every task of every job ----
+    local had_errors=0
+    # Queue dirs are kept until the retry pass below has read the failed tasks'
+    # .processing files (their content IS the task line to re-run), then removed.
+    local -a queue_dirs=()
+    # Process each backup job (pool failures accumulate into had_pool_errors)
+    for job in "${BACKUP_JOBS[@]}"; do
+        IFS='|' read -r src dest <<< "$job"
+
+        if [[ ! -d "$src" ]]; then
+            log_error "Source directory does not exist: $src"
+            continue
         fi
 
-        # Clean old task logs so analyse_logs only sees this pass's results
-        find "$TMPDIR/tlogs" -maxdepth 1 -type f -name "*.log" -delete 2>/dev/null || true
+        log_info "Processing: $src -> $dest"
+        # Check if lustre is detected at source
+        local lustre_check
+        lustre_check=$(check_lustre_xattr "$src")
+        log_info "Lustre check for source $src: $lustre_check"
 
-        local had_errors=0
-        # Process each backup job (per-job errors accumulate into had_pool_errors)
-        for job in "${BACKUP_JOBS[@]}"; do
-            IFS='|' read -r src dest <<< "$job"
+        # Build rsync options for this destination
+        local rsync_opts
+        rsync_opts=$(build_rsync_options "$dest" "$lustre_check")
+        log_info "Using rsync options: $rsync_opts"
 
-            if [[ ! -d "$src" ]]; then
-                log_error "Source directory does not exist: $src"
-                continue
-            fi
-
-            log_info "Processing: $src -> $dest"
-            # Check if lustre is detected at source
-            local lustre_check
-            lustre_check=$(check_lustre_xattr "$src")
-            log_info "Lustre check for source $src: $lustre_check"
-
-            # Build rsync options for this destination
-            local rsync_opts
-            rsync_opts=$(build_rsync_options "$dest" "$lustre_check")
-            log_info "Using rsync options: $rsync_opts"
-
-            # Add --dry-run to rsync options if in dry run mode
-            if [[ "$dry_run" == "true" ]]; then
-                rsync_opts="$rsync_opts --dry-run"
-                log_info "Added --dry-run to rsync options"
-            fi
-
-            # Build task queue (pass task_size_gb and task_size_nf for splitting)
-            local task_queue
-            task_queue=$(mktemp -d)
-            build_task_queue "$src" "$dest" "$depth" "$task_queue" "$rsync_opts" "$task_size_gb" "$task_size_nf"
-
-            local task_count
-            task_count=$(find "$task_queue" -name "task_*" -type f 2>/dev/null | wc -l)
-            log_info "Built task queue with $task_count tasks"
-
-            # Run worker pool (don't collect failed_list_file — we rely on error logs for retry decisions)
-            if ! run_worker_pool "$task_queue" "$jobs" "$TMPDIR/tlogs" "$depth" "$rsync_opts" "$mtime_days" ""; then
-                had_errors=1
-            fi
-
-            # Clean up task queue directory (owned by this function call)
-            rm -rf "$task_queue" 2>/dev/null || true
-        done
-
-        if [[ $had_errors -eq 0 ]]; then
-            log_info "All tasks completed without errors."
-            had_pool_errors=0
-            break
+        # Add --dry-run to rsync options if in dry run mode
+        if [[ "$dry_run" == "true" ]]; then
+            rsync_opts="$rsync_opts --dry-run"
+            log_info "Added --dry-run to rsync options"
         fi
 
+        # Build task queue (pass task_size_gb and task_size_nf for splitting)
+        local task_queue
+        task_queue=$(mktemp -d)
+        queue_dirs+=("$task_queue")
+        build_task_queue "$src" "$dest" "$depth" "$task_queue" "$rsync_opts" "$task_size_gb" "$task_size_nf"
+
+        local task_count
+        task_count=$(find "$task_queue" -name "task_*" -type f 2>/dev/null | wc -l)
+        log_info "Built task queue with $task_count tasks"
+
+        # Run worker pool (don't collect failed_list_file — we rely on error logs for retry decisions)
+        if ! run_worker_pool "$task_queue" "$jobs" "$TMPDIR/tlogs" "$depth" "$rsync_opts" "$mtime_days" ""; then
+            had_errors=1
+        fi
+    done
+
+    # ---- Analyse + single retry pass (only if pass 1 reported pool errors) ----
+    if [[ $had_errors -eq 0 ]]; then
+        log_info "All tasks completed without errors."
+        had_pool_errors=0
+    else
+        had_pool_errors=1
         # Analyse logs for errors — writes errored task basenames to error_tasks.list
-        local error_count
         analyse_logs "$TMPDIR/tlogs" "$TMPDIR/error_tasks.list" && error_count=0 || error_count=$?
         if [[ $error_count -eq 0 ]]; then
             log_info "No errors found in backup logs."
-            had_pool_errors=0
-            break
         fi
 
-        # Single retry pass: requeue only the tasks whose logs contain errors
-        if [[ -s "$TMPDIR/error_tasks.list" ]]; then
-            local retry_queue
+        # Retry pass: loop ONLY over error_tasks.list and re-run each failed task
+        # directly from the content of its .processing file (kept in the queue dirs).
+        if [[ $error_count -gt 0 ]] && [[ -s "$TMPDIR/error_tasks.list" ]]; then
+            local retry_queue retry_logs
             retry_queue=$(mktemp -d)
+            retry_logs=$(mktemp -d)
             local next_id=0
-            while IFS= read -r ft_path; do
-                local base
-                base=$(basename "$ft_path")
-                [[ "$base" != *.processing ]] && continue
-                local tname="${base%.processing}"
-
-                # Read the persisted task content (captured at claim time); the
-                # original .processing file lived in a per-job task_queue that is
-                # deleted before this retry runs.
-                local src_content="$TMPDIR/taskcontent/$tname"
-                if [[ -f "$src_content" ]]; then
-                    local task_content
-                    task_content=$(cat "$src_content" 2>/dev/null) || true
-                    if [[ -n "$task_content" ]]; then
-                        ((next_id++)) || true
-                        echo "$task_content" > "${retry_queue}/task_$(printf '%06d' $next_id)"
-                        log_info "Requeued: $tname (level=$(echo "$task_content" | cut -d'|' -f1))"
+            while IFS= read -r base; do
+                [[ -z "$base" || "$base" != *.processing ]] && continue
+                # Task IDs are per-queue, so the same basename can exist in more
+                # than one job's queue; requeue EVERY matching .processing file
+                # (its content IS the task line to re-run).
+                local qd found=0
+                for qd in "${queue_dirs[@]+"${queue_dirs[@]}"}"; do
+                    if [[ -f "$qd/$base" ]]; then
+                        local task_content
+                        task_content=$(<"$qd/$base")
+                        if [[ -n "$task_content" ]]; then
+                            ((next_id++)) || true
+                            printf '%s\n' "$task_content" > "$retry_queue/task_$(printf '%06d' $next_id)"
+                            log_info "Requeued: $base from ${qd##*/} (level=${task_content%%|*})"
+                            found=1
+                        fi
                     fi
+                done
+                if [[ $found -eq 0 ]]; then
+                    log_error "Retry: content for '$base' not found in queue dirs; skipping"
                 fi
             done < "$TMPDIR/error_tasks.list"
 
             if [[ $next_id -gt 0 ]]; then
-                had_pool_errors=0
-                run_worker_pool "$retry_queue" "$jobs" "$TMPDIR/tlogs" "$depth" "$rsync_opts" "$mtime_days" "" && : || had_pool_errors=1
-                rm -rf "$retry_queue" 2>/dev/null || true
+                log_info "Retry pass: $next_id task(s) requeued"
+                if run_worker_pool "$retry_queue" "$jobs" "$retry_logs" "$depth" "$rsync_opts" "$mtime_days" ""; then
+                    had_pool_errors=0
+                else
+                    had_pool_errors=1
+                fi
             fi
+            # Final analysis scans ONLY the retry logs: the pass-1 error logs are
+            # already-known failures (kept in tlogs for debugging); re-scanning
+            # them is wasted I/O and would flag a failure even when the retry
+            # succeeded.
+            log_info "Performing final error analysis..."
+            analyse_logs "$retry_logs" /dev/null || final_error_count=$?
+            # Preserve the retry's error logs (clean ones already deleted) next
+            # to the pass-1 logs, then drop the scratch dirs
+            mv "$retry_logs"/*.log "$TMPDIR/tlogs"/ 2>/dev/null || true
+            rm -rf "$retry_queue" "$retry_logs" 2>/dev/null || true
         fi
-        break  # single retry pass max
+    fi
+
+    # Remove the per-job queue dirs now that the retry pass has read them
+    for qd in "${queue_dirs[@]+"${queue_dirs[@]}"}"; do
+        rm -rf "$qd" 2>/dev/null || true
     done
 
     # Clean up any leftover .tasks directories from failed runs
@@ -1505,13 +1504,6 @@ main() {
     rm -f "$TMPDIR/tlogs"/*.processing 2>/dev/null || true
     rm -f "$TMPDIR/tlogs"/task_*.log.processing 2>/dev/null || true
     rm -f "$TMPDIR/tlogs"/*.tmp.log 2>/dev/null || true
-
-    # Analyse FINAL logs for errors (ignore errors to allow script to complete)
-    local final_error_count=0
-    if [[ $had_pool_errors -eq 1 ]] || [[ $error_count -ne 0 ]]; then
-        log_info "Performing final error analysis..."
-        analyse_logs "$TMPDIR/tlogs" /dev/null || final_error_count=$?
-    fi
 
     # Log job end time
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO] --------------------------" >> "$GLOBAL_LOG"
